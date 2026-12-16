@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <set>
 #include <string>
@@ -189,7 +190,8 @@ static void test_hash_tags_and_scan() {
 
 static void test_snapshot_and_wal_crash_recovery() {
     const std::string dir = "/tmp/oxnb_kv_test_persist";
-    ::system(("rm -rf " + dir + " && mkdir -p " + dir).c_str());
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
 
     {
         Shard s;
@@ -209,7 +211,7 @@ static void test_snapshot_and_wal_crash_recovery() {
         FILE* fp = std::fopen((dir + "/shard_0.wal").c_str(), "ab");
         CHECK(fp != nullptr);
         const char garbage[] = "TORN_TAIL_BYTES_12345";
-        std::fwrite(garbage, 1, sizeof(garbage), fp);
+        CHECK(std::fwrite(garbage, 1, sizeof(garbage), fp) == sizeof(garbage));
         std::fclose(fp);
     }
 
@@ -232,10 +234,10 @@ static void test_snapshot_and_wal_crash_recovery() {
         CHECK(fp != nullptr);
         std::fseek(fp, 15, SEEK_SET);
         uint8_t b = 0;
-        std::fread(&b, 1, 1, fp);
+        CHECK(std::fread(&b, 1, 1, fp) == 1);
         b ^= 0xFF;
         std::fseek(fp, 15, SEEK_SET);
-        std::fwrite(&b, 1, 1, fp);
+        CHECK(std::fwrite(&b, 1, 1, fp) == 1);
         std::fclose(fp);
 
         Shard s3;
@@ -244,7 +246,7 @@ static void test_snapshot_and_wal_crash_recovery() {
         CHECK(s3.get_sv("keep_me").value() == "intact");
     }
 
-    ::system(("rm -rf " + dir).c_str());
+    std::filesystem::remove_all(dir);
     std::cout << "[PASS] test_snapshot_and_wal_crash_recovery\n";
 }
 
