@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use 0xNB-KV in your work or benchmarks, please cite it as below."
+title: "0xNB-KV: Zero-Dependency Pure C++20 Thread-per-Core RESP2/RESP3 Key-Value Engine"
+version: "1.0.0"
+date-released: "2026-12-16"
+license: "Apache-2.0"
+url: "https://github.com/NIBBLX/0xnb-kv"
+authors:
+  - family-names: "Patra"
+    given-names: "Akash"
+    orcid: "https://orcid.org/0009-0002-6774-7734"
+    affiliation: "NIBBLX (0xNB)"
+keywords:
+  - key-value-store
+  - resp3
+  - swisstable
+  - avx2
+  - cpp20
+  - redis-compatible
+  - shared-nothing

@@ -1,0 +1,13 @@
+services:
+  oxnb-kv:
+    build: .
+    container_name: oxnb-kv
+    ports:
+      - "6379:6379"
+    volumes:
+      - oxnb_kv_data:/data
+    command: ["--host", "0.0.0.0", "--port", "6379", "--threads", "4", "--maxmemory", "2GB", "--policy", "allkeys-lfu", "--data-dir", "/data", "--wal"]
+    restart: unless-stopped
+
+volumes:
+  oxnb_kv_data:

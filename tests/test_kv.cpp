@@ -1,0 +1,371 @@
+#include "oxnb/kv/engine.hpp"
+
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace oxnb::kv;
+
+#define CHECK(cond)                                                              \
+    do {                                                                         \
+        if (!(cond)) {                                                           \
+            std::cerr << "FAIL at line " << __LINE__ << ": " #cond << "\n";      \
+            std::exit(1);                                                        \
+        }                                                                        \
+    } while (0)
+
+static std::string run_cmd(Engine& eng, const std::vector<std::string>& parts, bool& authed, bool& resp3) {
+    std::vector<std::string_view> args;
+    args.reserve(parts.size());
+    for (const auto& p : parts) args.emplace_back(p);
+    std::string out;
+    eng.execute_resp(args, authed, resp3, out);
+    return out;
+}
+
+static void test_slab_allocator() {
+    SlabAllocator slab;
+    std::vector<uint64_t> handles;
+    for (size_t sz : {1, 16, 32, 64, 128, 512, 1024, 4096, 8192, 65536}) {
+        uint8_t* p = nullptr;
+        uint64_t h = slab.alloc(sz, &p);
+        CHECK(p != nullptr);
+        std::memset(p, 0xAB, sz);
+        handles.push_back(h);
+    }
+    CHECK(slab.live_bytes() > 0);
+    for (uint64_t h : handles) slab.free_block(h);
+    CHECK(slab.live_bytes() == 0);
+
+    // Verify O(1) free-list reuse doesn't grow arena_bytes
+    size_t arena_before = slab.allocated_bytes();
+    for (int i = 0; i < 100; ++i) {
+        uint8_t* p = nullptr;
+        uint64_t h = slab.alloc(64, &p);
+        p[0] = 42;
+        slab.free_block(h);
+    }
+    CHECK(slab.allocated_bytes() == arena_before);
+    CHECK(slab.live_bytes() == 0);
+    std::cout << "[PASS] test_slab_allocator\n";
+}
+
+static void test_swiss_table_scale_and_tombstones() {
+    Shard shard;
+    constexpr int N = 20000;
+    for (int i = 0; i < N; ++i) {
+        std::string k = "key:" + std::to_string(i);
+        std::string v = "val:" + std::to_string(i * 3);
+        CHECK(shard.set_string(k, v).ok);
+    }
+    CHECK(shard.key_count() == N);
+
+    for (int i = 0; i < N; i += 2) {
+        CHECK(shard.del_key("key:" + std::to_string(i)));
+    }
+    CHECK(shard.key_count() == N / 2);
+
+    // Re-insert into tombstones
+    for (int i = 0; i < N; i += 2) {
+        CHECK(shard.set_string("key:" + std::to_string(i), "new:" + std::to_string(i)).ok);
+    }
+    CHECK(shard.key_count() == N);
+
+    for (int i = 0; i < N; ++i) {
+        auto sv = shard.get_sv("key:" + std::to_string(i));
+        CHECK(sv.has_value());
+        std::string expected = (i % 2 == 0) ? ("new:" + std::to_string(i)) : ("val:" + std::to_string(i * 3));
+        CHECK(*sv == expected);
+    }
+    std::cout << "[PASS] test_swiss_table_scale_and_tombstones\n";
+}
+
+static void test_strings_and_binary_safety() {
+    EngineConfig cfg;
+    cfg.num_shards = 4;
+    Engine eng(cfg);
+    bool authed = true, resp3 = false;
+
+    std::string bin_k("k\0with\r\nbytes", 13);
+    std::string bin_v("\x00\x01\xFF\r\n\x00hello", 11);
+    CHECK(eng.set(bin_k, bin_v));
+    auto got = eng.get(bin_k);
+    CHECK(got.has_value() && *got == bin_v);
+
+    // SET NX / XX / GET / KEEPTTL
+    CHECK(run_cmd(eng, {"SET", "s1", "v1", "NX"}, authed, resp3) == "+OK\r\n");
+    CHECK(run_cmd(eng, {"SET", "s1", "v2", "NX"}, authed, resp3) == "$-1\r\n");
+    CHECK(run_cmd(eng, {"SET", "s1", "v2", "XX", "GET"}, authed, resp3) == "$2\r\nv1\r\n");
+    CHECK(run_cmd(eng, {"SET", "missing", "v", "XX"}, authed, resp3) == "$-1\r\n");
+
+    CHECK(run_cmd(eng, {"INCR", "cnt"}, authed, resp3) == ":1\r\n");
+    CHECK(run_cmd(eng, {"INCRBY", "cnt", "9"}, authed, resp3) == ":10\r\n");
+    CHECK(run_cmd(eng, {"DECRBY", "cnt", "3"}, authed, resp3) == ":7\r\n");
+    CHECK(run_cmd(eng, {"APPEND", "cnt", "00"}, authed, resp3) == ":3\r\n");
+    CHECK(run_cmd(eng, {"GETDEL", "cnt"}, authed, resp3) == "$3\r\n700\r\n");
+    CHECK(run_cmd(eng, {"GET", "cnt"}, authed, resp3) == "$-1\r\n");
+    std::cout << "[PASS] test_strings_and_binary_safety\n";
+}
+
+static void test_ttl_and_eviction() {
+    Shard s;
+    SetOptions opts;
+    opts.ttl_ms = 80;
+    CHECK(s.set_string("ephem", "123", opts).ok);
+    CHECK(s.pttl_key("ephem") > 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(130));
+    CHECK(!s.get_sv("ephem").has_value());
+    CHECK(s.pttl_key("ephem") == -2);
+
+    // LRU Eviction under maxmemory
+    Shard bounded;
+    bounded.configure(8192, EvictionPolicy::AllKeysLRU);
+    for (int i = 0; i < 400; ++i) {
+        std::string k = "evict:" + std::to_string(i);
+        std::string v(64, 'x');
+        bounded.set_string(k, v);
+    }
+    CHECK(bounded.memory_bytes() <= 8192);
+    CHECK(bounded.stats().evicted_keys > 0);
+    std::cout << "[PASS] test_ttl_and_eviction\n";
+}
+
+static void test_collections_and_wrongtype() {
+    EngineConfig c2; c2.num_shards = 2; Engine eng(c2);
+    bool a = true, r3 = false;
+
+    // Hash
+    CHECK(run_cmd(eng, {"HSET", "h1", "f1", "v1", "f2", "v2"}, a, r3) == ":2\r\n");
+    CHECK(run_cmd(eng, {"HGET", "h1", "f1"}, a, r3) == "$2\r\nv1\r\n");
+    CHECK(run_cmd(eng, {"HLEN", "h1"}, a, r3) == ":2\r\n");
+    CHECK(run_cmd(eng, {"GET", "h1"}, a, r3).rfind("-WRONGTYPE", 0) == 0);
+
+    // List
+    CHECK(run_cmd(eng, {"RPUSH", "l1", "a", "b", "c"}, a, r3) == ":3\r\n");
+    CHECK(run_cmd(eng, {"LPOP", "l1"}, a, r3) == "$1\r\na\r\n");
+    CHECK(run_cmd(eng, {"LRANGE", "l1", "0", "-1"}, a, r3) == "*2\r\n$1\r\nb\r\n$1\r\nc\r\n");
+
+    // Set
+    CHECK(run_cmd(eng, {"SADD", "set1", "x", "y", "x"}, a, r3) == ":2\r\n");
+    CHECK(run_cmd(eng, {"SISMEMBER", "set1", "y"}, a, r3) == ":1\r\n");
+    CHECK(run_cmd(eng, {"SCARD", "set1"}, a, r3) == ":2\r\n");
+
+    // ZSet
+    CHECK(run_cmd(eng, {"ZADD", "z1", "10.5", "alice", "5.0", "bob", "20", "charlie"}, a, r3) == ":3\r\n");
+    CHECK(run_cmd(eng, {"ZRANGE", "z1", "0", "-1"}, a, r3) == "*3\r\n$3\r\nbob\r\n$5\r\nalice\r\n$7\r\ncharlie\r\n");
+    CHECK(run_cmd(eng, {"ZREVRANGE", "z1", "0", "0", "WITHSCORES"}, a, r3) == "*2\r\n$7\r\ncharlie\r\n$2\r\n20\r\n");
+    std::cout << "[PASS] test_collections_and_wrongtype\n";
+}
+
+static void test_hash_tags_and_scan() {
+    for (int i = 0; i < 100; ++i) {
+        uint32_t s1 = shard_for_key("user:{tenant42}:profile:" + std::to_string(i), 16);
+        uint32_t s2 = shard_for_key("user:{tenant42}:cart:" + std::to_string(i), 16);
+        CHECK(s1 == s2);
+    }
+
+    Shard shard;
+    std::set<std::string> expected;
+    for (int i = 0; i < 250; ++i) {
+        std::string k = "sc:" + std::to_string(i);
+        shard.set_string(k, "v");
+        expected.insert(k);
+    }
+    std::set<std::string> seen;
+    size_t cur = 0;
+    do {
+        auto [next_cur, keys] = shard.scan(cur, 17);
+        for (const auto& k : keys) seen.insert(k);
+        cur = next_cur;
+    } while (cur != 0);
+    CHECK(seen == expected);
+    std::cout << "[PASS] test_hash_tags_and_scan\n";
+}
+
+static void test_snapshot_and_wal_crash_recovery() {
+    const std::string dir = "/tmp/oxnb_kv_test_persist";
+    ::system(("rm -rf " + dir + " && mkdir -p " + dir).c_str());
+
+    {
+        Shard s;
+        CHECK(s.enable_wal(dir + "/shard_0.wal"));
+        s.set_string("alpha", "one");
+        s.set_string("beta", "two");
+        s.del_key("alpha");
+        bool cr = false, wt = false;
+        s.hset("myhash", "f", "v", cr, wt);
+        CHECK(s.save_snapshot(dir + "/shard_0.oxkv"));
+        s.set_string("gamma", "wal_only_after_snap");
+        s.close_wal();
+    }
+
+    // Simulate torn WAL tail (corrupt bytes appended at EOF)
+    {
+        FILE* fp = std::fopen((dir + "/shard_0.wal").c_str(), "ab");
+        CHECK(fp != nullptr);
+        const char garbage[] = "TORN_TAIL_BYTES_12345";
+        std::fwrite(garbage, 1, sizeof(garbage), fp);
+        std::fclose(fp);
+    }
+
+    // Reload snapshot + WAL
+    {
+        Shard s2;
+        CHECK(s2.load_snapshot(dir + "/shard_0.oxkv"));
+        CHECK(s2.enable_wal(dir + "/shard_0.wal"));
+        CHECK(!s2.get_sv("alpha").has_value());
+        CHECK(s2.get_sv("beta").value() == "two");
+        CHECK(s2.get_sv("gamma").value() == "wal_only_after_snap");
+        std::optional<std::string> hv;
+        bool wt = false;
+        CHECK(s2.hget("myhash", "f", hv, wt) && hv.value() == "v");
+    }
+
+    // Corrupt snapshot CRC check -> must reject cleanly without wiping existing shard
+    {
+        FILE* fp = std::fopen((dir + "/shard_0.oxkv").c_str(), "r+b");
+        CHECK(fp != nullptr);
+        std::fseek(fp, 15, SEEK_SET);
+        uint8_t b = 0;
+        std::fread(&b, 1, 1, fp);
+        b ^= 0xFF;
+        std::fseek(fp, 15, SEEK_SET);
+        std::fwrite(&b, 1, 1, fp);
+        std::fclose(fp);
+
+        Shard s3;
+        s3.set_string("keep_me", "intact");
+        CHECK(!s3.load_snapshot(dir + "/shard_0.oxkv"));
+        CHECK(s3.get_sv("keep_me").value() == "intact");
+    }
+
+    ::system(("rm -rf " + dir).c_str());
+    std::cout << "[PASS] test_snapshot_and_wal_crash_recovery\n";
+}
+
+static void test_resp_parser_and_auth() {
+    std::string wire = "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\nb\r\nPING\r\n*2\r\n$3\r\nGET\r\n$1\r\na";
+    std::vector<std::string_view> args;
+    size_t consumed = 0;
+
+    CHECK(RespParser::parse_one(wire.data(), wire.size(), args, consumed) == RespParseStatus::Ok);
+    CHECK(args.size() == 3 && args[0] == "SET" && args[2] == "b");
+
+    size_t off = consumed;
+    CHECK(RespParser::parse_one(wire.data() + off, wire.size() - off, args, consumed) == RespParseStatus::Ok);
+    CHECK(args.size() == 1 && args[0] == "PING");
+
+    off += consumed;
+    CHECK(RespParser::parse_one(wire.data() + off, wire.size() - off, args, consumed) == RespParseStatus::Incomplete);
+
+    // DoS huge bulk length rejection
+    std::string dos = "*1\r\n$9999999999\r\n";
+    CHECK(RespParser::parse_one(dos.data(), dos.size(), args, consumed) == RespParseStatus::Error);
+
+    // Auth test
+    EngineConfig ca; ca.num_shards = 2; ca.requirepass = "s3cr3t"; Engine eng(ca);
+    bool authed = false, r3 = false;
+    CHECK(run_cmd(eng, {"GET", "x"}, authed, r3).rfind("-NOAUTH", 0) == 0);
+    CHECK(run_cmd(eng, {"AUTH", "wrong"}, authed, r3).rfind("-WRONGPASS", 0) == 0);
+    CHECK(run_cmd(eng, {"AUTH", "s3cr3t"}, authed, r3) == "+OK\r\n");
+    CHECK(authed);
+    CHECK(run_cmd(eng, {"PING"}, authed, r3) == "+PONG\r\n");
+    std::cout << "[PASS] test_resp_parser_and_auth\n";
+}
+
+static void test_multithread_stress() {
+    EngineConfig c4; c4.num_shards = 4; Engine eng(c4);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&eng, t]() {
+            bool a = true, r3 = false;
+            for (int i = 0; i < 2500; ++i) {
+                std::string k = "mt:" + std::to_string((t * 1000) + (i % 500));
+                eng.set(k, "val:" + std::to_string(i));
+                auto g = eng.get(k);
+                (void)g;
+                if (i % 5 == 0) eng.del(k);
+                if (i % 7 == 0) run_cmd(eng, {"INCR", "mt_ctr:" + std::to_string(i % 16)}, a, r3);
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    CHECK(eng.dbsize() > 0);
+    std::cout << "[PASS] test_multithread_stress\n";
+}
+
+
+static void test_advanced_features() {
+    // 1. 0-Byte LFU Eviction
+    Shard lfu_shard;
+    lfu_shard.configure(8192, EvictionPolicy::AllKeysLFU);
+    lfu_shard.set_string("hot_key", std::string(64, 'H'));
+    for (int i = 0; i < 30; ++i) lfu_shard.get_sv("hot_key"); // boost frequency
+    for (int i = 0; i < 400; ++i) {
+        lfu_shard.set_string("cold:" + std::to_string(i), std::string(64, 'C'));
+    }
+    CHECK(lfu_shard.memory_bytes() <= 8192);
+    CHECK(lfu_shard.stats().evicted_keys > 0);
+
+    // 2. Redis 8.0 Per-Field Hash TTL + HINCRBY / HEXISTS / HKEYS / HVALS
+    EngineConfig cfg;
+    cfg.num_shards = 2;
+    Engine eng(cfg);
+    ClientSessionState sess;
+    auto exec = [&](const std::vector<std::string>& parts) {
+        std::vector<std::string_view> svs;
+        for (const auto& p : parts) svs.emplace_back(p);
+        std::string out;
+        eng.execute_resp(svs, sess, out);
+        return out;
+    };
+    CHECK(exec({"HSET", "uhash", "f1", "10", "f2", "20"}) == ":2\r\n");
+    CHECK(exec({"HINCRBY", "uhash", "f1", "5"}) == ":15\r\n");
+    CHECK(exec({"HEXISTS", "uhash", "f1"}) == ":1\r\n");
+    CHECK(exec({"HPEXPIRE", "uhash", "80", "FIELDS", "1", "f2"}) == "*1\r\n:1\r\n");
+    CHECK(exec({"HPERSIST", "uhash", "FIELDS", "1", "f1"}) == "*1\r\n:-1\r\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(130));
+    CHECK(exec({"HGET", "uhash", "f2"}) == "$-1\r\n");
+    CHECK(exec({"HGET", "uhash", "f1"}) == "$2\r\n15\r\n");
+
+    // 3. MULTI / EXEC / DISCARD
+    CHECK(exec({"MULTI"}) == "+OK\r\n");
+    CHECK(exec({"SET", "tx_k", "1"}) == "+QUEUED\r\n");
+    CHECK(exec({"INCR", "tx_k"}) == "+QUEUED\r\n");
+    CHECK(exec({"EXEC"}) == "*2\r\n+OK\r\n:2\r\n");
+    CHECK(exec({"MULTI"}) == "+OK\r\n");
+    CHECK(exec({"SET", "tx_k", "999"}) == "+QUEUED\r\n");
+    CHECK(exec({"DISCARD"}) == "+OK\r\n");
+    CHECK(exec({"GET", "tx_k"}) == "$1\r\n2\r\n");
+
+    // 4. LINDEX, ZINCRBY, ZRANK
+    CHECK(exec({"RPUSH", "mylist", "x", "y", "z"}) == ":3\r\n");
+    CHECK(exec({"LINDEX", "mylist", "-1"}) == "$1\r\nz\r\n");
+    CHECK(exec({"ZADD", "lb", "10", "p1", "20", "p2"}) == ":2\r\n");
+    CHECK(exec({"ZINCRBY", "lb", "15", "p1"}) == "$2\r\n25\r\n");
+    CHECK(exec({"ZRANK", "lb", "p1"}) == ":1\r\n");
+    CHECK(exec({"ZREVRANK", "lb", "p1"}) == ":0\r\n");
+    std::cout << "[PASS] test_advanced_features\n";
+}
+
+int main() {
+    std::cout << "Running 0xNB-KV Unit & Stress Suite (SIMD="
+              << (OXNB_KV_HAS_AVX2 ? "AVX2" : "Scalar") << ")...\n";
+    test_slab_allocator();
+    test_swiss_table_scale_and_tombstones();
+    test_strings_and_binary_safety();
+    test_ttl_and_eviction();
+    test_collections_and_wrongtype();
+    test_hash_tags_and_scan();
+    test_snapshot_and_wal_crash_recovery();
+    test_resp_parser_and_auth();
+    test_multithread_stress();
+    test_advanced_features();
+    std::cout << "ALL 10/10 TEST SUITES PASSED!\n";
+    return 0;
+}

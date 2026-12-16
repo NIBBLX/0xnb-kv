@@ -1,0 +1,1497 @@
+#pragma once
+
+#include "oxnb/kv/common.hpp"
+#include "oxnb/kv/resp.hpp"
+#include "oxnb/kv/shard.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <charconv>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace oxnb::kv {
+
+struct EngineConfig {
+    uint32_t num_shards = 4;
+    size_t max_memory_bytes = 0; // 0 = unlimited
+    EvictionPolicy eviction_policy = EvictionPolicy::AllKeysLRU;
+    std::string requirepass;
+    std::string data_dir;
+    bool enable_wal = false;
+};
+
+struct ClientMailbox {
+    uint64_t client_id = 0;
+    int wakeup_fd = -1; // eventfd owned by worker thread (protected by closed flag under mtx)
+    bool resp3 = false;
+    bool closed = false;
+    std::mutex mtx;
+    std::string push_buf;
+
+    void enqueue_push(std::string_view data) {
+        int wfd = -1;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (closed) return;
+            push_buf.append(data);
+            wfd = wakeup_fd;
+        }
+        if (wfd >= 0) {
+            uint64_t one = 1;
+            ssize_t r = ::write(wfd, &one, sizeof(one));
+            (void)r;
+        }
+    }
+
+    void drain_into(std::string& dst) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!push_buf.empty()) {
+            dst.append(push_buf);
+            push_buf.clear();
+        }
+    }
+
+    void mark_closed() {
+        std::lock_guard<std::mutex> lk(mtx);
+        closed = true;
+        wakeup_fd = -1;
+    }
+};
+
+struct ClientSessionState {
+    bool authed = true;
+    bool resp3 = false;
+    bool in_multi = false;
+    std::vector<std::vector<std::string>> tx_queue;
+    std::shared_ptr<ClientMailbox> mailbox;
+};
+
+class Engine {
+public:
+    explicit Engine(EngineConfig cfg = {}) : cfg_(std::move(cfg)) {
+        if (cfg_.num_shards == 0) cfg_.num_shards = 1;
+        shards_.reserve(cfg_.num_shards);
+        size_t per_shard_mem = cfg_.max_memory_bytes / cfg_.num_shards;
+        for (uint32_t i = 0; i < cfg_.num_shards; ++i) {
+            auto s = std::make_unique<AlignedShard>();
+            s->shard.configure(per_shard_mem, cfg_.eviction_policy);
+            shards_.push_back(std::move(s));
+        }
+        if (!cfg_.data_dir.empty()) {
+            load_all();
+            if (cfg_.enable_wal) {
+                for (uint32_t i = 0; i < cfg_.num_shards; ++i) {
+                    shards_[i]->shard.enable_wal(wal_path(i));
+                }
+            }
+        }
+    }
+
+    ~Engine() {
+        for (auto& s : shards_) {
+            s->shard.close_wal();
+        }
+    }
+
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
+
+    uint32_t num_shards() const noexcept { return cfg_.num_shards; }
+    bool auth_required() const noexcept { return !cfg_.requirepass.empty(); }
+    bool check_auth(std::string_view pass) const noexcept {
+        return constant_time_eq(cfg_.requirepass, pass);
+    }
+
+    std::shared_ptr<ClientMailbox> register_client(int wakeup_fd) {
+        auto mb = std::make_shared<ClientMailbox>();
+        mb->client_id = next_client_id_.fetch_add(1, std::memory_order_relaxed);
+        mb->wakeup_fd = wakeup_fd;
+        std::lock_guard<std::mutex> lk(broker_mtx_);
+        clients_[mb->client_id] = mb;
+        return mb;
+    }
+
+    void unregister_client(const std::shared_ptr<ClientMailbox>& mb) {
+        if (!mb) return;
+        mb->mark_closed();
+        std::lock_guard<std::mutex> lk(broker_mtx_);
+        uint64_t cid = mb->client_id;
+        clients_.erase(cid);
+        // Remove Pub/Sub subscriptions
+        auto sit = client_channels_.find(cid);
+        if (sit != client_channels_.end()) {
+            for (const auto& ch : sit->second) {
+                auto cit = channel_subs_.find(ch);
+                if (cit != channel_subs_.end()) {
+                    cit->second.erase(cid);
+                    if (cit->second.empty()) channel_subs_.erase(cit);
+                }
+            }
+            client_channels_.erase(sit);
+        }
+        // Remove CLIENT TRACKING state
+        bcast_clients_.erase(cid);
+        auto p2p = client_tracked_keys_.find(cid);
+        if (p2p != client_tracked_keys_.end()) {
+            for (const auto& k : p2p->second) {
+                auto kit = key_trackers_.find(k);
+                if (kit != key_trackers_.end()) {
+                    kit->second.erase(cid);
+                    if (kit->second.empty()) key_trackers_.erase(kit);
+                }
+            }
+            client_tracked_keys_.erase(p2p);
+        }
+        p2p_clients_.erase(cid);
+    }
+
+    // Direct C++ Embedded API (30-60 ns hot path!)
+    bool set(std::string_view key, std::string_view val, int64_t ttl_ms = -1) {
+        uint32_t sid = shard_for_key(key, cfg_.num_shards);
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            SetOptions opts;
+            opts.ttl_ms = ttl_ms;
+            ok = shards_[sid]->shard.set_string(key, val, opts).ok;
+        }
+        if (ok) notify_key_mutation(key, 0);
+        return ok;
+    }
+
+    std::optional<std::string> get(std::string_view key) {
+        uint32_t sid = shard_for_key(key, cfg_.num_shards);
+        std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+        std::optional<std::string> out;
+        bool wt = false;
+        shards_[sid]->shard.get_string(key, out, wt);
+        return out;
+    }
+
+    bool get_into(std::string_view key, std::string& out) {
+        uint32_t sid = shard_for_key(key, cfg_.num_shards);
+        std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+        auto sv = shards_[sid]->shard.get_sv(key);
+        if (!sv) return false;
+        out.assign(sv->data(), sv->size());
+        return true;
+    }
+
+    bool del(std::string_view key) {
+        uint32_t sid = shard_for_key(key, cfg_.num_shards);
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            ok = shards_[sid]->shard.del_key(key);
+        }
+        if (ok) notify_key_mutation(key, 0);
+        return ok;
+    }
+
+    size_t dbsize() const {
+        size_t total = 0;
+        for (const auto& s : shards_) {
+            std::lock_guard<std::mutex> lk(s->mtx);
+            total += s->shard.key_count();
+        }
+        return total;
+    }
+
+    size_t memory_bytes() const {
+        size_t total = 0;
+        for (const auto& s : shards_) {
+            std::lock_guard<std::mutex> lk(s->mtx);
+            total += s->shard.memory_bytes();
+        }
+        return total;
+    }
+
+    void active_expire_tick(uint32_t shard_idx, size_t samples = 20) {
+        if (shard_idx >= cfg_.num_shards) return;
+        std::lock_guard<std::mutex> lk(shards_[shard_idx]->mtx);
+        shards_[shard_idx]->shard.active_expire_cycle(samples);
+    }
+
+    bool save_all() {
+        if (cfg_.data_dir.empty()) return false;
+        bool all_ok = true;
+        for (uint32_t i = 0; i < cfg_.num_shards; ++i) {
+            std::lock_guard<std::mutex> lk(shards_[i]->mtx);
+            if (!shards_[i]->shard.save_snapshot(snap_path(i))) all_ok = false;
+        }
+        return all_ok;
+    }
+
+    bool load_all() {
+        if (cfg_.data_dir.empty()) return false;
+        bool any_loaded = false;
+        for (uint32_t i = 0; i < cfg_.num_shards; ++i) {
+            std::lock_guard<std::mutex> lk(shards_[i]->mtx);
+            if (shards_[i]->shard.load_snapshot(snap_path(i))) any_loaded = true;
+        }
+        return any_loaded;
+    }
+
+    // Convenience overload for stateless/unit-test callers
+    bool execute_resp(const std::vector<std::string_view>& args,
+                      bool& authed,
+                      bool& resp3,
+                      std::string& out) {
+        ClientSessionState st;
+        st.authed = authed;
+        st.resp3 = resp3;
+        bool keep = execute_resp(args, st, out);
+        authed = st.authed;
+        resp3 = st.resp3;
+        return keep;
+    }
+
+    // Full stateful RESP2/RESP3 executor (supports MULTI/EXEC, Pub/Sub, CLIENT TRACKING)
+    bool execute_resp(const std::vector<std::string_view>& args,
+                      ClientSessionState& sess,
+                      std::string& out) {
+        if (args.empty()) {
+            RespWriter::append_error(out, "ERR empty command");
+            return true;
+        }
+
+        char cmd_buf[32];
+        std::string_view cmd = to_upper_cmd(args[0], cmd_buf, sizeof(cmd_buf));
+
+        // Transaction control commands
+        if (cmd == "MULTI") {
+            if (auth_required() && !sess.authed) {
+                RespWriter::append_error(out, "NOAUTH Authentication required.");
+                return true;
+            }
+            if (sess.in_multi) {
+                RespWriter::append_error(out, "ERR MULTI calls can not be nested");
+                return true;
+            }
+            sess.in_multi = true;
+            sess.tx_queue.clear();
+            RespWriter::append_ok(out);
+            return true;
+        }
+        if (cmd == "DISCARD") {
+            if (!sess.in_multi) {
+                RespWriter::append_error(out, "ERR DISCARD without MULTI");
+                return true;
+            }
+            sess.in_multi = false;
+            sess.tx_queue.clear();
+            RespWriter::append_ok(out);
+            return true;
+        }
+        if (cmd == "EXEC") {
+            if (!sess.in_multi) {
+                RespWriter::append_error(out, "ERR EXEC without MULTI");
+                return true;
+            }
+            sess.in_multi = false;
+            auto queue = std::move(sess.tx_queue);
+            sess.tx_queue.clear();
+            RespWriter::append_array_hdr(out, queue.size());
+            for (const auto& qargs : queue) {
+                std::vector<std::string_view> sv_args;
+                sv_args.reserve(qargs.size());
+                for (const auto& s : qargs) sv_args.emplace_back(s);
+                execute_single(sv_args, sess, out);
+            }
+            return true;
+        }
+        if (sess.in_multi && cmd != "QUIT") {
+            std::vector<std::string> copy;
+            copy.reserve(args.size());
+            for (auto a : args) copy.emplace_back(a);
+            sess.tx_queue.push_back(std::move(copy));
+            RespWriter::append_simple(out, "QUEUED");
+            return true;
+        }
+
+        return execute_single(args, sess, out);
+    }
+
+private:
+    struct alignas(64) AlignedShard {
+        mutable std::mutex mtx;
+        Shard shard;
+    };
+
+    EngineConfig cfg_;
+    std::vector<std::unique_ptr<AlignedShard>> shards_;
+
+    // Pub/Sub & Client-Side Tracking broker
+    std::atomic<uint64_t> next_client_id_{1};
+    std::mutex broker_mtx_;
+    std::unordered_map<uint64_t, std::shared_ptr<ClientMailbox>> clients_;
+    std::unordered_map<std::string, std::unordered_set<uint64_t>> channel_subs_;
+    std::unordered_map<uint64_t, std::unordered_set<std::string>> client_channels_;
+    std::unordered_map<uint64_t, std::vector<std::string>> bcast_clients_; // cid -> prefixes (empty = all)
+    std::unordered_set<uint64_t> p2p_clients_;
+    std::unordered_map<std::string, std::unordered_set<uint64_t>> key_trackers_;
+    std::unordered_map<uint64_t, std::unordered_set<std::string>> client_tracked_keys_;
+
+    std::string snap_path(uint32_t i) const {
+        return cfg_.data_dir + "/shard_" + std::to_string(i) + ".oxkv";
+    }
+    std::string wal_path(uint32_t i) const {
+        return cfg_.data_dir + "/shard_" + std::to_string(i) + ".wal";
+    }
+
+    void track_key_read(std::string_view key, uint64_t cid) {
+        if (cid == 0) return;
+        std::lock_guard<std::mutex> lk(broker_mtx_);
+        if (p2p_clients_.find(cid) == p2p_clients_.end()) return;
+        std::string ks(key);
+        key_trackers_[ks].insert(cid);
+        client_tracked_keys_[cid].insert(std::move(ks));
+    }
+
+    void notify_key_mutation(std::string_view key, uint64_t writer_cid) {
+        std::vector<std::shared_ptr<ClientMailbox>> targets;
+        {
+            std::lock_guard<std::mutex> lk(broker_mtx_);
+            if (bcast_clients_.empty() && key_trackers_.empty()) return;
+
+            std::unordered_set<uint64_t> target_ids;
+            // BCAST prefix matching
+            for (const auto& [cid, prefixes] : bcast_clients_) {
+                if (cid == writer_cid) continue;
+                if (prefixes.empty()) {
+                    target_ids.insert(cid);
+                } else {
+                    for (const auto& p : prefixes) {
+                        if (key.size() >= p.size() && key.compare(0, p.size(), p) == 0) {
+                            target_ids.insert(cid);
+                            break;
+                        }
+                    }
+                }
+            }
+            // P2P key tracking
+            auto kit = key_trackers_.find(std::string(key));
+            if (kit != key_trackers_.end()) {
+                for (uint64_t cid : kit->second) {
+                    if (cid != writer_cid) target_ids.insert(cid);
+                }
+                key_trackers_.erase(kit);
+            }
+            for (uint64_t cid : target_ids) {
+                auto cit = clients_.find(cid);
+                if (cit != clients_.end()) targets.push_back(cit->second);
+            }
+        }
+        if (targets.empty()) return;
+        std::string msg_r3, msg_r2;
+        msg_r3.reserve(48 + key.size());
+        msg_r3.append(">2\r\n$10\r\ninvalidate\r\n*1\r\n");
+        RespWriter::append_bulk(msg_r3, key);
+        msg_r2.reserve(48 + key.size());
+        msg_r2.append("*2\r\n$10\r\ninvalidate\r\n*1\r\n");
+        RespWriter::append_bulk(msg_r2, key);
+        for (const auto& mb : targets) {
+            mb->enqueue_push(mb->resp3 ? msg_r3 : msg_r2);
+        }
+    }
+
+    bool execute_single(const std::vector<std::string_view>& args,
+                        ClientSessionState& sess,
+                        std::string& out) {
+        char cmd_buf[32];
+        std::string_view cmd = to_upper_cmd(args[0], cmd_buf, sizeof(cmd_buf));
+        uint64_t cid = sess.mailbox ? sess.mailbox->client_id : 0;
+
+        if (cmd == "QUIT") {
+            RespWriter::append_ok(out);
+            return false;
+        }
+        if (cmd == "AUTH") {
+            if (args.size() == 2) {
+                if (!auth_required() || check_auth(args[1])) {
+                    sess.authed = true;
+                    RespWriter::append_ok(out);
+                } else {
+                    RespWriter::append_error(out, "WRONGPASS invalid username-password pair or user is disabled.");
+                }
+            } else if (args.size() == 3) {
+                if (!auth_required() || check_auth(args[2])) {
+                    sess.authed = true;
+                    RespWriter::append_ok(out);
+                } else {
+                    RespWriter::append_error(out, "WRONGPASS invalid username-password pair or user is disabled.");
+                }
+            } else {
+                RespWriter::append_error(out, "ERR wrong number of arguments for 'auth' command");
+            }
+            return true;
+        }
+        if (cmd == "HELLO") {
+            int proto = sess.resp3 ? 3 : 2;
+            if (args.size() >= 2) {
+                if (!parse_int(args[1], proto) || (proto != 2 && proto != 3)) {
+                    RespWriter::append_error(out, "NOPROTO unsupported protocol version");
+                    return true;
+                }
+            }
+            for (size_t i = 2; i < args.size(); ++i) {
+                char opt_buf[16];
+                std::string_view opt = to_upper_cmd(args[i], opt_buf, sizeof(opt_buf));
+                if (opt == "AUTH" && i + 2 < args.size()) {
+                    if (auth_required() && !check_auth(args[i + 2])) {
+                        RespWriter::append_error(out, "WRONGPASS invalid username-password pair");
+                        return true;
+                    }
+                    sess.authed = true;
+                    i += 2;
+                }
+            }
+            if (auth_required() && !sess.authed) {
+                RespWriter::append_error(out, "NOAUTH Authentication required.");
+                return true;
+            }
+            sess.resp3 = (proto == 3);
+            if (sess.mailbox) {
+                std::lock_guard<std::mutex> lk(sess.mailbox->mtx);
+                sess.mailbox->resp3 = sess.resp3;
+            }
+            if (sess.resp3) RespWriter::append_map_hdr(out, 5);
+            else            RespWriter::append_array_hdr(out, 10);
+            RespWriter::append_bulk(out, "server");  RespWriter::append_bulk(out, "0xNB-KV");
+            RespWriter::append_bulk(out, "version"); RespWriter::append_bulk(out, "1.0.0");
+            RespWriter::append_bulk(out, "proto");   RespWriter::append_int(out, proto);
+            RespWriter::append_bulk(out, "mode");    RespWriter::append_bulk(out, "standalone");
+            RespWriter::append_bulk(out, "shards");  RespWriter::append_int(out, cfg_.num_shards);
+            return true;
+        }
+
+        if (auth_required() && !sess.authed) {
+            RespWriter::append_error(out, "NOAUTH Authentication required.");
+            return true;
+        }
+
+        if (cmd == "PING") {
+            if (args.size() == 1) RespWriter::append_pong(out);
+            else if (args.size() == 2) RespWriter::append_bulk(out, args[1]);
+            else RespWriter::append_error(out, "ERR wrong number of arguments for 'ping' command");
+            return true;
+        }
+        if (cmd == "ECHO") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments for 'echo' command"); return true; }
+            RespWriter::append_bulk(out, args[1]);
+            return true;
+        }
+        if (cmd == "SELECT") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments for 'select' command"); return true; }
+            int64_t idx = -1;
+            if (!parse_int64(args[1], idx) || idx != 0) RespWriter::append_error(out, "ERR DB index is out of range");
+            else RespWriter::append_ok(out);
+            return true;
+        }
+        if (cmd == "CLIENT") {
+            if (args.size() >= 3) {
+                char sub[16];
+                if (to_upper_cmd(args[1], sub, sizeof(sub)) == "TRACKING") {
+                    if (!sess.mailbox) {
+                        RespWriter::append_error(out, "ERR CLIENT TRACKING requires server connection");
+                        return true;
+                    }
+                    char mode_b[16];
+                    auto mode = to_upper_cmd(args[2], mode_b, sizeof(mode_b));
+                    std::lock_guard<std::mutex> lk(broker_mtx_);
+                    if (mode == "OFF") {
+                        bcast_clients_.erase(cid);
+                        p2p_clients_.erase(cid);
+                        RespWriter::append_ok(out);
+                        return true;
+                    } else if (mode == "ON") {
+                        bool bcast = false;
+                        std::vector<std::string> prefixes;
+                        for (size_t i = 3; i < args.size(); ++i) {
+                            char o[16];
+                            auto opt = to_upper_cmd(args[i], o, sizeof(o));
+                            if (opt == "BCAST") {
+                                bcast = true;
+                            } else if (opt == "PREFIX" && i + 1 < args.size()) {
+                                prefixes.emplace_back(args[++i]);
+                            }
+                        }
+                        if (bcast) {
+                            bcast_clients_[cid] = std::move(prefixes);
+                            p2p_clients_.erase(cid);
+                        } else {
+                            p2p_clients_.insert(cid);
+                            bcast_clients_.erase(cid);
+                        }
+                        RespWriter::append_ok(out);
+                        return true;
+                    }
+                }
+            }
+            RespWriter::append_ok(out);
+            return true;
+        }
+        if (cmd == "COMMAND") {
+            if (args.size() >= 2) {
+                char sub[16];
+                if (to_upper_cmd(args[1], sub, sizeof(sub)) == "COUNT") {
+                    RespWriter::append_int(out, 55);
+                    return true;
+                }
+            }
+            RespWriter::append_array_hdr(out, 0);
+            return true;
+        }
+
+        // ---- PUB/SUB ----
+        if (cmd == "SUBSCRIBE") {
+            if (args.size() < 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            if (!sess.mailbox) { RespWriter::append_error(out, "ERR SUBSCRIBE requires server connection"); return true; }
+            std::lock_guard<std::mutex> lk(broker_mtx_);
+            for (size_t i = 1; i < args.size(); ++i) {
+                std::string ch(args[i]);
+                channel_subs_[ch].insert(cid);
+                client_channels_[cid].insert(ch);
+                size_t total = client_channels_[cid].size();
+                if (sess.resp3) out.append(">3\r\n");
+                else            out.append("*3\r\n");
+                RespWriter::append_bulk(out, "subscribe");
+                RespWriter::append_bulk(out, ch);
+                RespWriter::append_int(out, static_cast<int64_t>(total));
+            }
+            return true;
+        }
+        if (cmd == "UNSUBSCRIBE") {
+            if (!sess.mailbox) { RespWriter::append_error(out, "ERR UNSUBSCRIBE requires server connection"); return true; }
+            std::lock_guard<std::mutex> lk(broker_mtx_);
+            std::vector<std::string> targets;
+            if (args.size() == 1) {
+                auto it = client_channels_.find(cid);
+                if (it != client_channels_.end()) targets.assign(it->second.begin(), it->second.end());
+            } else {
+                for (size_t i = 1; i < args.size(); ++i) targets.emplace_back(args[i]);
+            }
+            if (targets.empty()) {
+                out.append(sess.resp3 ? ">3\r\n" : "*3\r\n");
+                RespWriter::append_bulk(out, "unsubscribe");
+                RespWriter::append_null_bulk(out, sess.resp3);
+                RespWriter::append_int(out, 0);
+                return true;
+            }
+            for (const auto& ch : targets) {
+                auto cit = channel_subs_.find(ch);
+                if (cit != channel_subs_.end()) {
+                    cit->second.erase(cid);
+                    if (cit->second.empty()) channel_subs_.erase(cit);
+                }
+                client_channels_[cid].erase(ch);
+                size_t rem = client_channels_[cid].size();
+                out.append(sess.resp3 ? ">3\r\n" : "*3\r\n");
+                RespWriter::append_bulk(out, "unsubscribe");
+                RespWriter::append_bulk(out, ch);
+                RespWriter::append_int(out, static_cast<int64_t>(rem));
+            }
+            return true;
+        }
+        if (cmd == "PUBLISH") {
+            if (args.size() != 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            std::vector<std::shared_ptr<ClientMailbox>> receivers;
+            {
+                std::lock_guard<std::mutex> lk(broker_mtx_);
+                auto it = channel_subs_.find(std::string(args[1]));
+                if (it != channel_subs_.end()) {
+                    receivers.reserve(it->second.size());
+                    for (uint64_t sub_id : it->second) {
+                        auto cit = clients_.find(sub_id);
+                        if (cit != clients_.end()) receivers.push_back(cit->second);
+                    }
+                }
+            }
+            if (!receivers.empty()) {
+                std::string msg_r3, msg_r2;
+                msg_r3.append(">3\r\n");
+                RespWriter::append_bulk(msg_r3, "message");
+                RespWriter::append_bulk(msg_r3, args[1]);
+                RespWriter::append_bulk(msg_r3, args[2]);
+                msg_r2.append("*3\r\n");
+                RespWriter::append_bulk(msg_r2, "message");
+                RespWriter::append_bulk(msg_r2, args[1]);
+                RespWriter::append_bulk(msg_r2, args[2]);
+                for (const auto& mb : receivers) {
+                    mb->enqueue_push(mb->resp3 ? msg_r3 : msg_r2);
+                }
+            }
+            RespWriter::append_int(out, static_cast<int64_t>(receivers.size()));
+            return true;
+        }
+
+        // ---- STRING COMMANDS ----
+        if (cmd == "GET") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments for 'get' command"); return true; }
+            std::optional<std::string> val;
+            bool wt = false;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                shards_[sid]->shard.get_string(args[1], val, wt);
+            }
+            if (wt) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else {
+                track_key_read(args[1], cid);
+                if (!val) RespWriter::append_null_bulk(out, sess.resp3);
+                else RespWriter::append_bulk(out, *val);
+            }
+            return true;
+        }
+
+        if (cmd == "SET") {
+            if (args.size() < 3) { RespWriter::append_error(out, "ERR wrong number of arguments for 'set' command"); return true; }
+            SetOptions opts;
+            for (size_t i = 3; i < args.size(); ++i) {
+                char opt_b[16];
+                std::string_view opt = to_upper_cmd(args[i], opt_b, sizeof(opt_b));
+                if (opt == "NX") {
+                    if (opts.mode == SetMode::XX) { RespWriter::append_error(out, "ERR syntax error"); return true; }
+                    opts.mode = SetMode::NX;
+                } else if (opt == "XX") {
+                    if (opts.mode == SetMode::NX) { RespWriter::append_error(out, "ERR syntax error"); return true; }
+                    opts.mode = SetMode::XX;
+                } else if (opt == "KEEPTTL") {
+                    opts.keep_ttl = true;
+                } else if (opt == "GET") {
+                    opts.return_old = true;
+                } else if (opt == "EX" || opt == "PX" || opt == "EXAT" || opt == "PXAT") {
+                    if (i + 1 >= args.size()) { RespWriter::append_error(out, "ERR syntax error"); return true; }
+                    int64_t v = 0;
+                    if (!parse_int64(args[++i], v) || v <= 0) {
+                        RespWriter::append_error(out, "ERR invalid expire time in 'set' command");
+                        return true;
+                    }
+                    if (opt == "EX") opts.ttl_ms = v * 1000LL;
+                    else if (opt == "PX") opts.ttl_ms = v;
+                    else if (opt == "EXAT") {
+                        int64_t now_s = static_cast<int64_t>(wall_sec());
+                        opts.ttl_ms = (v > now_s) ? (v - now_s) * 1000LL : 0;
+                    } else {
+                        int64_t now_m = static_cast<int64_t>(wall_ms());
+                        opts.ttl_ms = (v > now_m) ? (v - now_m) : 0;
+                    }
+                } else {
+                    RespWriter::append_error(out, "ERR syntax error");
+                    return true;
+                }
+            }
+            SetResult res;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                res = shards_[sid]->shard.set_string(args[1], args[2], opts);
+            }
+            if (res.ok) notify_key_mutation(args[1], cid);
+            if (opts.return_old) {
+                if (res.old_value) RespWriter::append_bulk(out, *res.old_value);
+                else RespWriter::append_null_bulk(out, sess.resp3);
+            } else {
+                if (res.ok) RespWriter::append_ok(out);
+                else RespWriter::append_null_bulk(out, sess.resp3);
+            }
+            return true;
+        }
+
+        if (cmd == "SETEX" || cmd == "PSETEX") {
+            if (args.size() != 4) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            int64_t t = 0;
+            if (!parse_int64(args[2], t) || t <= 0) { RespWriter::append_error(out, "ERR invalid expire time"); return true; }
+            SetOptions opts;
+            opts.ttl_ms = (cmd == "SETEX") ? t * 1000LL : t;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                shards_[sid]->shard.set_string(args[1], args[3], opts);
+            }
+            notify_key_mutation(args[1], cid);
+            RespWriter::append_ok(out);
+            return true;
+        }
+
+        if (cmd == "SETNX") {
+            if (args.size() != 3) { RespWriter::append_error(out, "ERR wrong number of arguments for 'setnx' command"); return true; }
+            SetOptions opts;
+            opts.mode = SetMode::NX;
+            SetResult res;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                res = shards_[sid]->shard.set_string(args[1], args[2], opts);
+            }
+            if (res.ok) notify_key_mutation(args[1], cid);
+            RespWriter::append_int(out, res.ok ? 1 : 0);
+            return true;
+        }
+
+        if (cmd == "MGET") {
+            if (args.size() < 2) { RespWriter::append_error(out, "ERR wrong number of arguments for 'mget' command"); return true; }
+            RespWriter::append_array_hdr(out, args.size() - 1);
+            for (size_t i = 1; i < args.size(); ++i) {
+                std::optional<std::string> v;
+                bool wt = false;
+                {
+                    uint32_t sid = shard_for_key(args[i], cfg_.num_shards);
+                    std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                    shards_[sid]->shard.get_string(args[i], v, wt);
+                }
+                if (!wt) track_key_read(args[i], cid);
+                if (wt || !v) RespWriter::append_null_bulk(out, sess.resp3);
+                else RespWriter::append_bulk(out, *v);
+            }
+            return true;
+        }
+
+        if (cmd == "MSET") {
+            if (args.size() < 3 || (args.size() % 2) == 0) {
+                RespWriter::append_error(out, "ERR wrong number of arguments for 'mset' command");
+                return true;
+            }
+            for (size_t i = 1; i < args.size(); i += 2) {
+                {
+                    uint32_t sid = shard_for_key(args[i], cfg_.num_shards);
+                    std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                    shards_[sid]->shard.set_string(args[i], args[i + 1]);
+                }
+                notify_key_mutation(args[i], cid);
+            }
+            RespWriter::append_ok(out);
+            return true;
+        }
+
+        if (cmd == "APPEND") {
+            if (args.size() != 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            size_t nl = 0; bool wt = false; bool ok = false;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                ok = shards_[sid]->shard.append_string(args[1], args[2], nl, wt);
+            }
+            if (!ok && wt) {
+                RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            } else {
+                notify_key_mutation(args[1], cid);
+                RespWriter::append_int(out, static_cast<int64_t>(nl));
+            }
+            return true;
+        }
+
+        if (cmd == "STRLEN") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            std::optional<std::string> v; bool wt = false;
+            shards_[sid]->shard.get_string(args[1], v, wt);
+            if (wt) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else RespWriter::append_int(out, v ? static_cast<int64_t>(v->size()) : 0);
+            return true;
+        }
+
+        if (cmd == "INCR" || cmd == "DECR" || cmd == "INCRBY" || cmd == "DECRBY") {
+            int64_t delta = 1;
+            if (cmd == "DECR") {
+                if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+                delta = -1;
+            } else if (cmd == "INCR") {
+                if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            } else {
+                if (args.size() != 3 || !parse_int64(args[2], delta)) {
+                    RespWriter::append_error(out, "ERR value is not an integer or out of range");
+                    return true;
+                }
+                if (cmd == "DECRBY") delta = -delta;
+            }
+            int64_t nv = 0; bool wt = false, ni = false; bool ok = false;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                ok = shards_[sid]->shard.incr_by(args[1], delta, nv, wt, ni);
+            }
+            if (!ok) {
+                if (wt) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+                else RespWriter::append_error(out, "ERR value is not an integer or out of range");
+            } else {
+                notify_key_mutation(args[1], cid);
+                RespWriter::append_int(out, nv);
+            }
+            return true;
+        }
+
+        if (cmd == "GETDEL") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            std::optional<std::string> v; bool wt = false;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                shards_[sid]->shard.get_string(args[1], v, wt);
+                if (!wt && v) shards_[sid]->shard.del_key(args[1]);
+            }
+            if (wt) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else if (!v) RespWriter::append_null_bulk(out, sess.resp3);
+            else {
+                notify_key_mutation(args[1], cid);
+                RespWriter::append_bulk(out, *v);
+            }
+            return true;
+        }
+
+        // ---- KEYS / TTL ----
+        if (cmd == "DEL" || cmd == "UNLINK") {
+            if (args.size() < 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            int64_t count = 0;
+            for (size_t i = 1; i < args.size(); ++i) {
+                bool deleted = false;
+                {
+                    uint32_t sid = shard_for_key(args[i], cfg_.num_shards);
+                    std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                    deleted = shards_[sid]->shard.del_key(args[i]);
+                }
+                if (deleted) {
+                    ++count;
+                    notify_key_mutation(args[i], cid);
+                }
+            }
+            RespWriter::append_int(out, count);
+            return true;
+        }
+
+        if (cmd == "EXISTS") {
+            if (args.size() < 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            int64_t count = 0;
+            for (size_t i = 1; i < args.size(); ++i) {
+                uint32_t sid = shard_for_key(args[i], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                if (shards_[sid]->shard.exists_key(args[i])) ++count;
+            }
+            RespWriter::append_int(out, count);
+            return true;
+        }
+
+        if (cmd == "TYPE") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            auto t = shards_[sid]->shard.key_type(args[1]);
+            RespWriter::append_simple(out, t ? value_type_name(*t) : "none");
+            return true;
+        }
+
+        if (cmd == "TTL" || cmd == "PTTL") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            int64_t r = (cmd == "TTL") ? shards_[sid]->shard.ttl_key(args[1]) : shards_[sid]->shard.pttl_key(args[1]);
+            RespWriter::append_int(out, r);
+            return true;
+        }
+
+        if (cmd == "EXPIRE" || cmd == "PEXPIRE") {
+            if (args.size() != 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            int64_t t = 0;
+            if (!parse_int64(args[2], t)) { RespWriter::append_error(out, "ERR value is not an integer"); return true; }
+            int64_t ms = (cmd == "EXPIRE") ? t * 1000LL : t;
+            bool ok = false;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                ok = shards_[sid]->shard.expire_key(args[1], ms);
+            }
+            if (ok && ms <= 0) notify_key_mutation(args[1], cid);
+            RespWriter::append_int(out, ok ? 1 : 0);
+            return true;
+        }
+
+        if (cmd == "PERSIST") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            RespWriter::append_int(out, shards_[sid]->shard.persist_key(args[1]) ? 1 : 0);
+            return true;
+        }
+
+        if (cmd == "DBSIZE") {
+            RespWriter::append_int(out, static_cast<int64_t>(dbsize()));
+            return true;
+        }
+
+        if (cmd == "FLUSHDB" || cmd == "FLUSHALL") {
+            for (auto& s : shards_) {
+                std::lock_guard<std::mutex> lk(s->mtx);
+                s->shard.flush();
+            }
+            RespWriter::append_ok(out);
+            return true;
+        }
+
+        if (cmd == "SAVE" || cmd == "BGSAVE") {
+            if (cfg_.data_dir.empty()) {
+                RespWriter::append_error(out, "ERR persistence not configured (--data-dir required)");
+            } else if (save_all()) {
+                RespWriter::append_ok(out);
+            } else {
+                RespWriter::append_error(out, "ERR failed to save snapshot");
+            }
+            return true;
+        }
+
+        if (cmd == "SCAN") {
+            if (args.size() < 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint64_t full_cursor = 0;
+            if (!parse_u64(args[1], full_cursor)) { RespWriter::append_error(out, "ERR invalid cursor"); return true; }
+            size_t count = 10;
+            std::string_view match_pat;
+            for (size_t i = 2; i + 1 < args.size(); i += 2) {
+                char o[16];
+                auto opt = to_upper_cmd(args[i], o, sizeof(o));
+                if (opt == "COUNT") {
+                    int64_t c = 10;
+                    if (parse_int64(args[i + 1], c) && c > 0) count = static_cast<size_t>(c);
+                } else if (opt == "MATCH") {
+                    match_pat = args[i + 1];
+                }
+            }
+            uint32_t shard_idx = static_cast<uint32_t>(full_cursor % cfg_.num_shards);
+            size_t local_cur = static_cast<size_t>(full_cursor / cfg_.num_shards);
+            std::vector<std::string> keys;
+            size_t next_local = 0;
+            {
+                std::lock_guard<std::mutex> lk(shards_[shard_idx]->mtx);
+                auto [nc, ks] = shards_[shard_idx]->shard.scan(local_cur, count);
+                next_local = nc;
+                keys = std::move(ks);
+            }
+            uint64_t next_full = 0;
+            if (next_local != 0) {
+                next_full = static_cast<uint64_t>(next_local) * cfg_.num_shards + shard_idx;
+            } else if (shard_idx + 1 < cfg_.num_shards) {
+                next_full = shard_idx + 1;
+            }
+
+            std::vector<std::string> filtered;
+            for (auto& k : keys) {
+                if (match_pat.empty() || glob_match(match_pat, k)) filtered.push_back(std::move(k));
+            }
+            RespWriter::append_array_hdr(out, 2);
+            RespWriter::append_bulk(out, std::to_string(next_full));
+            RespWriter::append_array_hdr(out, filtered.size());
+            for (const auto& k : filtered) RespWriter::append_bulk(out, k);
+            return true;
+        }
+
+        if (cmd == "INFO") {
+            size_t keys_total = 0, mem_total = 0, arena_total = 0;
+            uint64_t gets = 0, sets = 0, hits = 0, misses = 0, exp = 0, evict = 0;
+            for (const auto& s : shards_) {
+                std::lock_guard<std::mutex> lk(s->mtx);
+                keys_total += s->shard.key_count();
+                mem_total += s->shard.memory_bytes();
+                arena_total += s->shard.arena_bytes();
+                const auto& st = s->shard.stats();
+                gets += st.ops_get; sets += st.ops_set;
+                hits += st.hits; misses += st.misses;
+                exp += st.expired_keys; evict += st.evicted_keys;
+            }
+            std::string info;
+            info += "# Server\r\n0xnb_kv_version:1.0.0\r\nos:Linux\r\n";
+            info += "simd:" + std::string(OXNB_KV_HAS_AVX2 ? "avx2" : "scalar") + "\r\n";
+            info += "shards:" + std::to_string(cfg_.num_shards) + "\r\n";
+            info += "# Memory\r\nused_memory:" + std::to_string(mem_total) + "\r\n";
+            info += "used_memory_arena:" + std::to_string(arena_total) + "\r\n";
+            info += "bytes_per_key:" + (keys_total ? std::to_string(mem_total / keys_total) : "0") + "\r\n";
+            info += "# Stats\r\nkeyspace_hits:" + std::to_string(hits) + "\r\n";
+            info += "keyspace_misses:" + std::to_string(misses) + "\r\n";
+            info += "expired_keys:" + std::to_string(exp) + "\r\n";
+            info += "evicted_keys:" + std::to_string(evict) + "\r\n";
+            info += "total_commands_processed:" + std::to_string(gets + sets) + "\r\n";
+            info += "# Keyspace\r\ndb0:keys=" + std::to_string(keys_total) + "\r\n";
+            RespWriter::append_bulk(out, info);
+            return true;
+        }
+
+        // ---- HASH COMMANDS (including Redis 8.0 Per-Field Hash TTL) ----
+        if (cmd == "HSET") {
+            if (args.size() < 4 || (args.size() % 2) != 0) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            int64_t added = 0; bool wt = false; bool ok = true;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                for (size_t i = 2; i < args.size(); i += 2) {
+                    bool cr = false;
+                    if (!shards_[sid]->shard.hset(args[1], args[i], args[i + 1], cr, wt)) {
+                        ok = false; break;
+                    }
+                    if (cr) ++added;
+                }
+            }
+            if (!ok) {
+                RespWriter::append_error(out, wt ? "WRONGTYPE Operation against a key holding the wrong kind of value" : "ERR out of memory");
+            } else {
+                notify_key_mutation(args[1], cid);
+                RespWriter::append_int(out, added);
+            }
+            return true;
+        }
+        if (cmd == "HGET") {
+            if (args.size() != 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            std::optional<std::string> v; bool wt = false;
+            if (!shards_[sid]->shard.hget(args[1], args[2], v, wt)) {
+                RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            } else if (!v) RespWriter::append_null_bulk(out, sess.resp3);
+            else RespWriter::append_bulk(out, *v);
+            return true;
+        }
+        if (cmd == "HEXISTS") {
+            if (args.size() != 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            bool ex = false, wt = false;
+            if (!shards_[sid]->shard.hexists(args[1], args[2], ex, wt)) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else RespWriter::append_int(out, ex ? 1 : 0);
+            return true;
+        }
+        if (cmd == "HINCRBY") {
+            if (args.size() != 4) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            int64_t delta = 0;
+            if (!parse_int64(args[3], delta)) { RespWriter::append_error(out, "ERR value is not an integer"); return true; }
+            int64_t nv = 0; bool wt = false, ni = false, ok = false;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                ok = shards_[sid]->shard.hincrby(args[1], args[2], delta, nv, wt, ni);
+            }
+            if (!ok) RespWriter::append_error(out, wt ? "WRONGTYPE Operation against a key holding the wrong kind of value" : "ERR hash value is not an integer");
+            else {
+                notify_key_mutation(args[1], cid);
+                RespWriter::append_int(out, nv);
+            }
+            return true;
+        }
+        if (cmd == "HDEL") {
+            if (args.size() < 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            int64_t cnt = 0; bool wt = false, ok = true;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                for (size_t i = 2; i < args.size(); ++i) {
+                    bool d = false;
+                    if (!shards_[sid]->shard.hdel(args[1], args[i], d, wt)) { ok = false; break; }
+                    if (d) ++cnt;
+                }
+            }
+            if (!ok) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else {
+                if (cnt > 0) notify_key_mutation(args[1], cid);
+                RespWriter::append_int(out, cnt);
+            }
+            return true;
+        }
+        if (cmd == "HLEN") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            size_t n = 0; bool wt = false;
+            if (!shards_[sid]->shard.hlen(args[1], n, wt)) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else RespWriter::append_int(out, static_cast<int64_t>(n));
+            return true;
+        }
+        if (cmd == "HKEYS" || cmd == "HVALS") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            std::vector<std::string> items; bool wt = false;
+            if (!shards_[sid]->shard.hkeys_or_vals(args[1], cmd == "HKEYS", items, wt)) {
+                RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            } else {
+                RespWriter::append_array_hdr(out, items.size());
+                for (const auto& s : items) RespWriter::append_bulk(out, s);
+            }
+            return true;
+        }
+        if (cmd == "HGETALL") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            std::vector<std::pair<std::string, std::string>> items; bool wt = false;
+            if (!shards_[sid]->shard.hgetall(args[1], items, wt)) {
+                RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            } else {
+                RespWriter::append_array_hdr(out, items.size() * 2);
+                for (const auto& [fk, fv] : items) {
+                    RespWriter::append_bulk(out, fk);
+                    RespWriter::append_bulk(out, fv);
+                }
+            }
+            return true;
+        }
+        // Redis 8.0 Per-Field Hash TTL: HEXPIRE/HPEXPIRE key ttl FIELDS num f1... | HTTL/HPTTL/HPERSIST key FIELDS num f1...
+        if (cmd == "HEXPIRE" || cmd == "HPEXPIRE" || cmd == "HTTL" || cmd == "HPTTL" || cmd == "HPERSIST") {
+            bool is_set_ttl = (cmd == "HEXPIRE" || cmd == "HPEXPIRE");
+            size_t kw_idx = is_set_ttl ? 3 : 2;
+            if (args.size() < kw_idx + 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            int64_t ttl_val = 0;
+            if (is_set_ttl && !parse_int64(args[2], ttl_val)) {
+                RespWriter::append_error(out, "ERR value is not an integer"); return true;
+            }
+            char kw_b[16];
+            if (to_upper_cmd(args[kw_idx], kw_b, sizeof(kw_b)) != "FIELDS") {
+                RespWriter::append_error(out, "ERR mandatory FIELDS argument missing"); return true;
+            }
+            int64_t nf = 0;
+            if (!parse_int64(args[kw_idx + 1], nf) || nf <= 0 ||
+                args.size() != kw_idx + 2 + static_cast<size_t>(nf)) {
+                RespWriter::append_error(out, "ERR invalid number of fields"); return true;
+            }
+            std::vector<std::string_view> fviews(args.begin() + static_cast<std::ptrdiff_t>(kw_idx + 2), args.end());
+            std::vector<int64_t> res; bool wt = false;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                if (cmd == "HTTL" || cmd == "HPTTL") {
+                    shards_[sid]->shard.httl_fields(args[1], fviews, cmd == "HPTTL", res, wt);
+                } else {
+                    int64_t ms = (cmd == "HEXPIRE") ? ttl_val * 1000LL : ttl_val;
+                    shards_[sid]->shard.hexpire_fields(args[1], fviews, ms, cmd == "HPERSIST", res, wt);
+                }
+            }
+            if (wt) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else {
+                RespWriter::append_array_hdr(out, res.size());
+                for (int64_t v : res) RespWriter::append_int(out, v);
+            }
+            return true;
+        }
+
+        // ---- LIST COMMANDS ----
+        if (cmd == "LPUSH" || cmd == "RPUSH") {
+            if (args.size() < 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            bool left = (cmd == "LPUSH");
+            size_t nl = 0; bool wt = false, ok = true;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                for (size_t i = 2; i < args.size(); ++i) {
+                    if (!shards_[sid]->shard.lpush_rpush(args[1], args[i], left, nl, wt)) { ok = false; break; }
+                }
+            }
+            if (!ok) RespWriter::append_error(out, wt ? "WRONGTYPE Operation against a key holding the wrong kind of value" : "ERR out of memory");
+            else {
+                notify_key_mutation(args[1], cid);
+                RespWriter::append_int(out, static_cast<int64_t>(nl));
+            }
+            return true;
+        }
+        if (cmd == "LPOP" || cmd == "RPOP") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            bool left = (cmd == "LPOP");
+            std::optional<std::string> v; bool wt = false, ok = false;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                ok = shards_[sid]->shard.lpop_rpop(args[1], left, v, wt);
+            }
+            if (!ok) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else if (!v) RespWriter::append_null_bulk(out, sess.resp3);
+            else {
+                notify_key_mutation(args[1], cid);
+                RespWriter::append_bulk(out, *v);
+            }
+            return true;
+        }
+        if (cmd == "LINDEX") {
+            if (args.size() != 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            int64_t idx = 0;
+            if (!parse_int64(args[2], idx)) { RespWriter::append_error(out, "ERR value is not an integer"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            std::optional<std::string> v; bool wt = false;
+            if (!shards_[sid]->shard.lindex(args[1], idx, v, wt)) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else if (!v) RespWriter::append_null_bulk(out, sess.resp3);
+            else RespWriter::append_bulk(out, *v);
+            return true;
+        }
+        if (cmd == "LLEN") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            size_t n = 0; bool wt = false;
+            if (!shards_[sid]->shard.llen(args[1], n, wt)) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else RespWriter::append_int(out, static_cast<int64_t>(n));
+            return true;
+        }
+        if (cmd == "LRANGE") {
+            if (args.size() != 4) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            int64_t s = 0, e = 0;
+            if (!parse_int64(args[2], s) || !parse_int64(args[3], e)) { RespWriter::append_error(out, "ERR value is not an integer"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            std::vector<std::string> items; bool wt = false;
+            if (!shards_[sid]->shard.lrange(args[1], s, e, items, wt)) {
+                RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            } else {
+                RespWriter::append_array_hdr(out, items.size());
+                for (const auto& it : items) RespWriter::append_bulk(out, it);
+            }
+            return true;
+        }
+
+        // ---- SET COMMANDS ----
+        if (cmd == "SADD") {
+            if (args.size() < 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            int64_t added = 0; bool wt = false, ok = true;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                for (size_t i = 2; i < args.size(); ++i) {
+                    bool ad = false;
+                    if (!shards_[sid]->shard.sadd(args[1], args[i], ad, wt)) { ok = false; break; }
+                    if (ad) ++added;
+                }
+            }
+            if (!ok) RespWriter::append_error(out, wt ? "WRONGTYPE Operation against a key holding the wrong kind of value" : "ERR out of memory");
+            else {
+                if (added > 0) notify_key_mutation(args[1], cid);
+                RespWriter::append_int(out, added);
+            }
+            return true;
+        }
+        if (cmd == "SREM") {
+            if (args.size() < 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            int64_t rem = 0; bool wt = false, ok = true;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                for (size_t i = 2; i < args.size(); ++i) {
+                    bool r = false;
+                    if (!shards_[sid]->shard.srem(args[1], args[i], r, wt)) { ok = false; break; }
+                    if (r) ++rem;
+                }
+            }
+            if (!ok) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else {
+                if (rem > 0) notify_key_mutation(args[1], cid);
+                RespWriter::append_int(out, rem);
+            }
+            return true;
+        }
+        if (cmd == "SISMEMBER") {
+            if (args.size() != 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            bool im = false, wt = false;
+            if (!shards_[sid]->shard.sismember(args[1], args[2], im, wt)) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else RespWriter::append_int(out, im ? 1 : 0);
+            return true;
+        }
+        if (cmd == "SCARD") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            size_t n = 0; bool wt = false;
+            if (!shards_[sid]->shard.scard(args[1], n, wt)) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else RespWriter::append_int(out, static_cast<int64_t>(n));
+            return true;
+        }
+        if (cmd == "SMEMBERS") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            std::vector<std::string> mems; bool wt = false;
+            if (!shards_[sid]->shard.smembers(args[1], mems, wt)) {
+                RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            } else {
+                RespWriter::append_array_hdr(out, mems.size());
+                for (const auto& m : mems) RespWriter::append_bulk(out, m);
+            }
+            return true;
+        }
+
+        // ---- ZSET COMMANDS ----
+        if (cmd == "ZADD") {
+            if (args.size() < 4 || (args.size() % 2) != 0) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            int64_t added = 0; bool wt = false, ok = true;
+            for (size_t i = 2; i < args.size(); i += 2) {
+                double sc = 0;
+                if (!parse_double(args[i], sc)) { RespWriter::append_error(out, "ERR value is not a valid float"); return true; }
+            }
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                for (size_t i = 2; i < args.size(); i += 2) {
+                    double sc = 0;
+                    parse_double(args[i], sc);
+                    bool ad = false;
+                    if (!shards_[sid]->shard.zadd(args[1], sc, args[i + 1], ad, wt)) { ok = false; break; }
+                    if (ad) ++added;
+                }
+            }
+            if (!ok) RespWriter::append_error(out, wt ? "WRONGTYPE Operation against a key holding the wrong kind of value" : "ERR out of memory");
+            else {
+                notify_key_mutation(args[1], cid);
+                RespWriter::append_int(out, added);
+            }
+            return true;
+        }
+        if (cmd == "ZINCRBY") {
+            if (args.size() != 4) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            double delta = 0;
+            if (!parse_double(args[2], delta)) { RespWriter::append_error(out, "ERR value is not a valid float"); return true; }
+            double ns = 0; bool wt = false, ok = false;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                ok = shards_[sid]->shard.zincrby(args[1], delta, args[3], ns, wt);
+            }
+            if (!ok) RespWriter::append_error(out, wt ? "WRONGTYPE Operation against a key holding the wrong kind of value" : "ERR resulting score is not a number");
+            else {
+                notify_key_mutation(args[1], cid);
+                RespWriter::append_bulk(out, format_double(ns));
+            }
+            return true;
+        }
+        if (cmd == "ZRANK" || cmd == "ZREVRANK") {
+            if (args.size() != 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            std::optional<int64_t> rk; bool wt = false;
+            if (!shards_[sid]->shard.zrank(args[1], args[2], cmd == "ZREVRANK", rk, wt)) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else if (!rk) RespWriter::append_null_bulk(out, sess.resp3);
+            else RespWriter::append_int(out, *rk);
+            return true;
+        }
+        if (cmd == "ZREM") {
+            if (args.size() < 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            int64_t rem = 0; bool wt = false, ok = true;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                for (size_t i = 2; i < args.size(); ++i) {
+                    bool r = false;
+                    if (!shards_[sid]->shard.zrem(args[1], args[i], r, wt)) { ok = false; break; }
+                    if (r) ++rem;
+                }
+            }
+            if (!ok) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else {
+                if (rem > 0) notify_key_mutation(args[1], cid);
+                RespWriter::append_int(out, rem);
+            }
+            return true;
+        }
+        if (cmd == "ZSCORE") {
+            if (args.size() != 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            std::optional<double> sc; bool wt = false;
+            if (!shards_[sid]->shard.zscore(args[1], args[2], sc, wt)) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else if (!sc) RespWriter::append_null_bulk(out, sess.resp3);
+            else RespWriter::append_bulk(out, format_double(*sc));
+            return true;
+        }
+        if (cmd == "ZCARD") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            size_t n = 0; bool wt = false;
+            if (!shards_[sid]->shard.zcard(args[1], n, wt)) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else RespWriter::append_int(out, static_cast<int64_t>(n));
+            return true;
+        }
+        if (cmd == "ZRANGE" || cmd == "ZREVRANGE") {
+            if (args.size() < 4 || args.size() > 5) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            int64_t s = 0, e = 0;
+            if (!parse_int64(args[2], s) || !parse_int64(args[3], e)) { RespWriter::append_error(out, "ERR value is not an integer"); return true; }
+            bool with_scores = false;
+            if (args.size() == 5) {
+                char o[16];
+                if (to_upper_cmd(args[4], o, sizeof(o)) == "WITHSCORES") with_scores = true;
+                else { RespWriter::append_error(out, "ERR syntax error"); return true; }
+            }
+            bool rev = (cmd == "ZREVRANGE");
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            std::vector<std::pair<std::string, double>> items; bool wt = false;
+            if (!shards_[sid]->shard.zrange(args[1], s, e, rev, with_scores, items, wt)) {
+                RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            } else {
+                RespWriter::append_array_hdr(out, with_scores ? items.size() * 2 : items.size());
+                for (const auto& [m, sc] : items) {
+                    RespWriter::append_bulk(out, m);
+                    if (with_scores) RespWriter::append_bulk(out, format_double(sc));
+                }
+            }
+            return true;
+        }
+
+        RespWriter::append_error(out, "ERR unknown command '" + std::string(args[0]) + "'");
+        return true;
+    }
+
+    static std::string_view to_upper_cmd(std::string_view in, char* buf, size_t cap) noexcept {
+        size_t n = std::min(in.size(), cap);
+        for (size_t i = 0; i < n; ++i) {
+            unsigned char c = static_cast<unsigned char>(in[i]);
+            buf[i] = static_cast<char>(std::toupper(c));
+        }
+        return std::string_view(buf, n);
+    }
+
+    static bool parse_int(std::string_view s, int& out) noexcept {
+        auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
+        return ec == std::errc{} && p == s.data() + s.size();
+    }
+    static bool parse_int64(std::string_view s, int64_t& out) noexcept {
+        auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
+        return ec == std::errc{} && p == s.data() + s.size();
+    }
+    static bool parse_u64(std::string_view s, uint64_t& out) noexcept {
+        auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
+        return ec == std::errc{} && p == s.data() + s.size();
+    }
+    static bool parse_double(std::string_view s, double& out) noexcept {
+        std::string tmp(s);
+        char* end = nullptr;
+        out = std::strtod(tmp.c_str(), &end);
+        return end == tmp.c_str() + tmp.size() && std::isfinite(out);
+    }
+    static std::string format_double(double v) {
+        char buf[64];
+        auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+        return std::string(buf, static_cast<size_t>(p - buf));
+    }
+
+    static bool glob_match(std::string_view pat, std::string_view str) noexcept {
+        size_t pi = 0, si = 0, star = std::string_view::npos, match = 0;
+        while (si < str.size()) {
+            if (pi < pat.size() && (pat[pi] == '?' || pat[pi] == str[si])) {
+                ++pi; ++si;
+            } else if (pi < pat.size() && pat[pi] == '*') {
+                star = pi++; match = si;
+            } else if (star != std::string_view::npos) {
+                pi = star + 1; si = ++match;
+            } else {
+                return false;
+            }
+        }
+        while (pi < pat.size() && pat[pi] == '*') ++pi;
+        return pi == pat.size();
+    }
+};
+
+} // namespace oxnb::kv

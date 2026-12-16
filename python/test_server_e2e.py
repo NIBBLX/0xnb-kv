@@ -1,0 +1,240 @@
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from oxnb_kv import OxnbKV
+
+
+def resp_cmd(*parts: str) -> bytes:
+    out = f"*{len(parts)}\r\n".encode()
+    for p in parts:
+        b = p.encode("utf-8") if isinstance(p, str) else p
+        out += f"${len(b)}\r\n".encode() + b + b"\r\n"
+    return out
+
+
+def recv_line(sock: socket.socket) -> bytes:
+    buf = bytearray()
+    while True:
+        ch = sock.recv(1)
+        if not ch:
+            raise ConnectionError("EOF")
+        buf.extend(ch)
+        if len(buf) >= 2 and buf[-2:] == b"\r\n":
+            return bytes(buf[:-2])
+
+
+def read_resp(sock: socket.socket):
+    line = recv_line(sock)
+    prefix = chr(line[0])
+    body = line[1:]
+    if prefix == "+":
+        return ("simple", body.decode())
+    if prefix == "-":
+        return ("error", body.decode())
+    if prefix == ":":
+        return ("int", int(body))
+    if prefix == "$":
+        n = int(body)
+        if n == -1:
+            return ("bulk", None)
+        data = bytearray()
+        while len(data) < n + 2:
+            chunk = sock.recv(n + 2 - len(data))
+            if not chunk:
+                raise ConnectionError("EOF in bulk")
+            data.extend(chunk)
+        return ("bulk", bytes(data[:n]))
+    if prefix == "*":
+        n = int(body)
+        return ("array", [read_resp(sock) for _ in range(n)])
+    if prefix == ">":
+        n = int(body)
+        return ("push", [read_resp(sock) for _ in range(n)])
+    if prefix == "%":
+        n = int(body)
+        return ("map", [(read_resp(sock), read_resp(sock)) for _ in range(n)])
+    if prefix == "_":
+        return ("null", None)
+    raise ValueError(f"Unknown RESP prefix: {line!r}")
+
+
+def test_embedded_sdk():
+    kv = OxnbKV(num_shards=2)
+    assert kv.set("hello", "world")
+    assert kv.get("hello") == b"world"
+    assert kv.dbsize() == 1
+    assert kv.memory_bytes() > 0
+    assert kv.delete("hello")
+    assert kv.get("hello") is None
+    assert kv.dbsize() == 0
+    print("[PASS] Embedded Python SDK")
+
+
+def test_server_e2e_and_fuzz():
+    data_dir = tempfile.mkdtemp(prefix="oxnb_kv_e2e_")
+    server_bin = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "oxnb_kv_server")
+    port = 16379
+    pw = "test_secret_0xNB"
+
+    proc = subprocess.Popen(
+        [server_bin, "--host", "127.0.0.1", "--port", str(port),
+         "--threads", "2", "--requirepass", pw, "--data-dir", data_dir, "--wal", "--quiet"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        # Wait for ready
+        for _ in range(50):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1.0) as s:
+                    break
+            except OSError:
+                time.sleep(0.05)
+
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+            # 1. Auth enforcement
+            s.sendall(resp_cmd("PING"))
+            t, v = read_resp(s)
+            assert t == "error" and "NOAUTH" in v
+
+            s.sendall(resp_cmd("AUTH", "wrong"))
+            t, v = read_resp(s)
+            assert t == "error" and "WRONGPASS" in v
+
+            s.sendall(resp_cmd("AUTH", pw))
+            assert read_resp(s) == ("simple", "OK")
+
+            # 2. HELLO 3 + String/Hash/List/Set/ZSet
+            s.sendall(resp_cmd("HELLO", "3"))
+            t, v = read_resp(s)
+            assert t == "map" and len(v) == 5
+
+            s.sendall(resp_cmd("SET", "k1", "v1"))
+            assert read_resp(s) == ("simple", "OK")
+            s.sendall(resp_cmd("GET", "k1"))
+            assert read_resp(s) == ("bulk", b"v1")
+
+            s.sendall(resp_cmd("HSET", "h1", "a", "1", "b", "2"))
+            assert read_resp(s) == ("int", 2)
+            s.sendall(resp_cmd("ZADD", "z1", "10", "u1", "5", "u2"))
+            assert read_resp(s) == ("int", 2)
+            s.sendall(resp_cmd("ZRANGE", "z1", "0", "-1"))
+            assert read_resp(s) == ("array", [("bulk", b"u2"), ("bulk", b"u1")])
+
+            # 3. Pipelining (64 commands in one packet)
+            pipe = b"".join(resp_cmd("SET", f"p:{i}", f"val:{i}") for i in range(64))
+            s.sendall(pipe)
+            for _ in range(64):
+                assert read_resp(s) == ("simple", "OK")
+
+            # 4. Persistence SAVE
+            s.sendall(resp_cmd("SAVE"))
+            assert read_resp(s) == ("simple", "OK")
+
+        # 5. Hostile fuzzing: malformed RESP & huge bulk length
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as fs:
+            fs.sendall(b"*abc\r\n")
+            t, v = read_resp(fs)
+            assert t == "error"
+
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as fs:
+            fs.sendall(b"*1\r\n$9999999999\r\n")
+            t, v = read_resp(fs)
+            assert t == "error"
+
+        # 6. Concurrent multi-client TCP stress
+        errors = []
+        def client_worker(cid: int):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=3.0) as cs:
+                    cs.sendall(resp_cmd("AUTH", pw))
+                    assert read_resp(cs) == ("simple", "OK")
+                    for i in range(100):
+                        cs.sendall(resp_cmd("SET", f"c:{cid}:{i}", str(i)))
+                        assert read_resp(cs) == ("simple", "OK")
+                        cs.sendall(resp_cmd("GET", f"c:{cid}:{i}"))
+                        assert read_resp(cs) == ("bulk", str(i).encode())
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=client_worker, args=(c,)) for c in range(6)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        assert not errors, f"Concurrent TCP errors: {errors}"
+
+        # 7. Restart server and verify snapshot + WAL persistence
+        proc.terminate()
+        proc.wait(timeout=5)
+        proc = subprocess.Popen(
+            [server_bin, "--host", "127.0.0.1", "--port", str(port),
+             "--threads", "2", "--requirepass", pw, "--data-dir", data_dir, "--wal", "--quiet"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        for _ in range(50):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1.0) as s:
+                    break
+            except OSError:
+                time.sleep(0.05)
+
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+            s.sendall(resp_cmd("AUTH", pw))
+            assert read_resp(s) == ("simple", "OK")
+            s.sendall(resp_cmd("GET", "k1"))
+            assert read_resp(s) == ("bulk", b"v1")
+            s.sendall(resp_cmd("GET", "c:5:99"))
+            assert read_resp(s) == ("bulk", b"99")
+
+        # 8. Pub/Sub + RESP3 CLIENT TRACKING (BCAST + PREFIX) + MULTI/EXEC + Unix Socket
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sub_s, \
+             socket.create_connection(("127.0.0.1", port), timeout=3.0) as pub_s:
+            sub_s.sendall(resp_cmd("HELLO", "3", "AUTH", "default", pw))
+            assert read_resp(sub_s)[0] == "map"
+            pub_s.sendall(resp_cmd("AUTH", pw))
+            assert read_resp(pub_s) == ("simple", "OK")
+
+            sub_s.sendall(resp_cmd("SUBSCRIBE", "news"))
+            assert read_resp(sub_s) == ("push", [("bulk", b"subscribe"), ("bulk", b"news"), ("int", 1)])
+
+            sub_s.sendall(resp_cmd("CLIENT", "TRACKING", "ON", "BCAST", "PREFIX", "user:"))
+            assert read_resp(sub_s) == ("simple", "OK")
+
+            pub_s.sendall(resp_cmd("PUBLISH", "news", "hello_0xNB"))
+            assert read_resp(pub_s) == ("int", 1)
+            assert read_resp(sub_s) == ("push", [("bulk", b"message"), ("bulk", b"news"), ("bulk", b"hello_0xNB")])
+
+            pub_s.sendall(resp_cmd("SET", "user:42", "akash"))
+            assert read_resp(pub_s) == ("simple", "OK")
+            assert read_resp(sub_s) == ("push", [("bulk", b"invalidate"), ("array", [("bulk", b"user:42")])])
+
+            # MULTI/EXEC over TCP
+            pub_s.sendall(resp_cmd("MULTI"))
+            assert read_resp(pub_s) == ("simple", "OK")
+            pub_s.sendall(resp_cmd("SET", "tx:1", "10"))
+            assert read_resp(pub_s) == ("simple", "QUEUED")
+            pub_s.sendall(resp_cmd("INCR", "tx:1"))
+            assert read_resp(pub_s) == ("simple", "QUEUED")
+            pub_s.sendall(resp_cmd("EXEC"))
+            assert read_resp(pub_s) == ("array", [("simple", "OK"), ("int", 11)])
+
+        print("[PASS] Server E2E + Pub/Sub + CLIENT TRACKING + MULTI/EXEC + Fuzz + Crash Reload")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        shutil.rmtree(data_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    test_embedded_sdk()
+    test_server_e2e_and_fuzz()

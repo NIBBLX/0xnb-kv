@@ -1,0 +1,25 @@
+name: 0xNB-KV 5-Gate CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y g++ make python3
+      - name: Gate 1 - AVX2 Release Build & Unit Suite
+        run: make all && make test
+      - name: Gate 2 - Scalar (-mno-avx2) Parity Suite
+        run: make scalar
+      - name: Gate 3 - ASan + UBSan + LeakSanitizer
+        run: make asan
+      - name: Gate 4 - ThreadSanitizer (TSan)
+        run: make tsan || setarch x86_64 -R ./build/test_kv_tsan
+      - name: Gate 5 - Python SDK & Live Server E2E + Fuzzing
+        run: make test-python
