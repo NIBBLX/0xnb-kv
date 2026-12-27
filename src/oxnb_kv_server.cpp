@@ -3,6 +3,8 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
+#include <limits>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +28,7 @@ using namespace oxnb::kv;
 namespace {
 
 std::atomic<bool> g_running{true};
+std::atomic<size_t> g_active_clients{0};
 
 void handle_signal(int) {
     g_running.store(false, std::memory_order_relaxed);
@@ -72,6 +75,7 @@ int create_unix_listener(const std::string& path) {
         ::close(fd);
         return -1;
     }
+    ::chmod(path.c_str(), 0660);
     if (::listen(fd, 1024) != 0) {
         ::close(fd);
         return -1;
@@ -84,21 +88,26 @@ struct ClientConn {
     std::string in_buf;
     std::string out_buf;
     size_t out_off = 0;
+    uint64_t last_active_ms = 0;
     ClientSessionState sess;
     bool close_after_write = false;
 };
 
 static constexpr size_t kMaxClientInBuf = 64ULL * 1024ULL * 1024ULL;
+static constexpr size_t kMaxClientOutBuf = 64ULL * 1024ULL * 1024ULL;
 
 void worker_loop(uint32_t worker_id,
                  const std::string& host,
                  uint16_t port,
                  const std::string& unix_path,
+                 size_t max_clients,
+                 uint64_t idle_timeout_ms,
                  Engine* engine,
                  std::atomic<int>* startup_err) {
     int lfd = create_reuseport_listener(host, port);
     if (lfd < 0) {
         startup_err->store(errno, std::memory_order_relaxed);
+        g_running.store(false, std::memory_order_relaxed);
         return;
     }
 
@@ -108,6 +117,7 @@ void worker_loop(uint32_t worker_id,
         if (ufd < 0) {
             ::close(lfd);
             startup_err->store(errno, std::memory_order_relaxed);
+            g_running.store(false, std::memory_order_relaxed);
             return;
         }
     }
@@ -120,6 +130,7 @@ void worker_loop(uint32_t worker_id,
         if (ufd >= 0) ::close(ufd);
         ::close(lfd);
         startup_err->store(errno, std::memory_order_relaxed);
+        g_running.store(false, std::memory_order_relaxed);
         return;
     }
 
@@ -144,6 +155,7 @@ void worker_loop(uint32_t worker_id,
         if (it != conns.end()) {
             engine->unregister_client(it->second.sess.mailbox);
             conns.erase(it);
+            g_active_clients.fetch_sub(1, std::memory_order_relaxed);
         }
         ::epoll_ctl(epfd, EPOLL_CTL_DEL, cfd, nullptr);
         ::close(cfd);
@@ -184,12 +196,22 @@ void worker_loop(uint32_t worker_id,
                 if (errno == EINTR) continue;
                 break;
             }
+            size_t cur_clients = g_active_clients.fetch_add(1, std::memory_order_relaxed);
+            if (cur_clients >= max_clients) {
+                g_active_clients.fetch_sub(1, std::memory_order_relaxed);
+                static constexpr char kMaxCliErr[] = "-ERR max number of clients reached\r\n";
+                ssize_t w = ::send(cfd, kMaxCliErr, sizeof(kMaxCliErr) - 1, MSG_NOSIGNAL);
+                (void)w;
+                ::close(cfd);
+                continue;
+            }
             if (is_tcp) {
                 int nodelay = 1;
                 ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
             }
             ClientConn cc;
             cc.fd = cfd;
+            cc.last_active_ms = now_ms();
             cc.sess.authed = !engine->auth_required();
             cc.sess.mailbox = engine->register_client(wfd);
             conns.emplace(cfd, std::move(cc));
@@ -226,6 +248,10 @@ void worker_loop(uint32_t worker_id,
                 std::vector<int> to_close;
                 for (auto& [cfd, c] : conns) {
                     c.sess.mailbox->drain_into(c.out_buf);
+                    if (c.out_buf.size() - c.out_off > kMaxClientOutBuf) {
+                        to_close.push_back(cfd);
+                        continue;
+                    }
                     if (c.out_off < c.out_buf.size()) {
                         if (!flush_out(c)) to_close.push_back(cfd);
                         else update_epoll(c);
@@ -251,6 +277,7 @@ void worker_loop(uint32_t worker_id,
                 while (true) {
                     ssize_t r = ::recv(fd, recv_tmp, sizeof(recv_tmp), 0);
                     if (r > 0) {
+                        c.last_active_ms = now_ms();
                         if (c.in_buf.size() + static_cast<size_t>(r) > kMaxClientInBuf) {
                             RespWriter::append_error(c.out_buf, "ERR max request buffer exceeded");
                             c.close_after_write = true;
@@ -292,7 +319,7 @@ void worker_loop(uint32_t worker_id,
                 if (offset > 0) c.in_buf.erase(0, offset);
 
                 c.sess.mailbox->drain_into(c.out_buf);
-                if (!flush_out(c) || closed) {
+                if (c.out_buf.size() - c.out_off > kMaxClientOutBuf || !flush_out(c) || closed) {
                     close_conn(fd);
                     continue;
                 }
@@ -310,12 +337,22 @@ void worker_loop(uint32_t worker_id,
         uint64_t tnow = now_ms();
         if (tnow - last_expire_ms >= 100) {
             engine->active_expire_tick(worker_id, 20);
+            if (idle_timeout_ms > 0) {
+                std::vector<int> idle_fds;
+                for (const auto& [cfd, cc] : conns) {
+                    if (tnow >= cc.last_active_ms && (tnow - cc.last_active_ms) >= idle_timeout_ms) {
+                        idle_fds.push_back(cfd);
+                    }
+                }
+                for (int cfd : idle_fds) close_conn(cfd);
+            }
             last_expire_ms = tnow;
         }
     }
 
     for (auto& [cfd, cc] : conns) {
         engine->unregister_client(cc.sess.mailbox);
+        g_active_clients.fetch_sub(1, std::memory_order_relaxed);
         ::close(cfd);
     }
     ::close(wfd);
@@ -327,31 +364,50 @@ void worker_loop(uint32_t worker_id,
     ::close(lfd);
 }
 
-size_t parse_mem_arg(const std::string& s) {
-    if (s.empty()) return 0;
-    char* end = nullptr;
-    unsigned long long val = std::strtoull(s.c_str(), &end, 10);
-    if (end == s.c_str()) return 0;
-    std::string unit(end);
+template <typename T>
+bool parse_strict_uint(std::string_view s, T& out, T min_v, T max_v) noexcept {
+    if (s.empty()) return false;
+    uint64_t val = 0;
+    auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+    if (ec != std::errc{} || p != s.data() + s.size()) return false;
+    if (val < static_cast<uint64_t>(min_v) || val > static_cast<uint64_t>(max_v)) return false;
+    out = static_cast<T>(val);
+    return true;
+}
+
+bool parse_mem_arg(const std::string& s, size_t& out) {
+    if (s.empty()) return false;
+    uint64_t val = 0;
+    auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+    if (ec != std::errc{} || p == s.data()) return false;
+    std::string unit(p, static_cast<size_t>((s.data() + s.size()) - p));
     for (auto& ch : unit) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    if (unit == "k" || unit == "kb") return static_cast<size_t>(val) * 1024ULL;
-    if (unit == "m" || unit == "mb") return static_cast<size_t>(val) * 1024ULL * 1024ULL;
-    if (unit == "g" || unit == "gb") return static_cast<size_t>(val) * 1024ULL * 1024ULL * 1024ULL;
-    return static_cast<size_t>(val);
+    uint64_t mult = 1;
+    if (unit.empty() || unit == "b") mult = 1;
+    else if (unit == "k" || unit == "kb") mult = 1024ULL;
+    else if (unit == "m" || unit == "mb") mult = 1024ULL * 1024ULL;
+    else if (unit == "g" || unit == "gb") mult = 1024ULL * 1024ULL * 1024ULL;
+    else return false;
+    if (val > std::numeric_limits<size_t>::max() / mult) return false;
+    out = static_cast<size_t>(val * mult);
+    return true;
 }
 
 void print_usage() {
-    std::cout << "0xNB-KV v1.0.0 — Pure C++20 Thread-per-Core RESP2/RESP3 KV Engine\n"
+    std::cout << "0xNB-KV v1.0.1 — Pure C++20 Thread-per-Core RESP2/RESP3 KV Engine\n"
               << "Usage: oxnb_kv_server [options]\n"
               << "  --host <ip>          Bind IP (default: 127.0.0.1)\n"
               << "  --port <port>        TCP port (default: 6379)\n"
               << "  --unixsocket <path>  Optional Unix domain socket path\n"
               << "  --threads <n>        Worker threads / shards (default: hardware_concurrency)\n"
+              << "  --maxclients <n>     Maximum concurrent client connections (default: 10000)\n"
+              << "  --timeout <sec>      Close idle clients after N seconds, 0=off (default: 300)\n"
               << "  --maxmemory <size>   Memory limit, e.g. 512MB, 4GB (default: 0 = unlimited)\n"
               << "  --policy <p>         allkeys-lru | volatile-lru | allkeys-lfu | volatile-lfu | noeviction\n"
               << "  --requirepass <pw>   Password for AUTH (or OXNB_KV_PASS env)\n"
               << "  --data-dir <dir>     Directory for fork-less snapshots & WAL\n"
               << "  --wal                Enable CRC32 Write-Ahead Log\n"
+              << "  --wal-fsync          fsync() WAL on every write (strict durability)\n"
               << "  --quiet              Suppress startup banner\n";
 }
 
@@ -366,6 +422,8 @@ int main(int argc, char** argv) {
     uint16_t port = 6379;
     std::string unix_path;
     uint32_t threads = std::max(1U, std::thread::hardware_concurrency());
+    size_t max_clients = 10000;
+    uint64_t idle_timeout_sec = 300;
     bool quiet = false;
 
     EngineConfig cfg;
@@ -378,11 +436,34 @@ int main(int argc, char** argv) {
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
         else if (a == "--quiet") { quiet = true; }
         else if (a == "--wal") { cfg.enable_wal = true; }
+        else if (a == "--wal-fsync") { cfg.enable_wal = true; cfg.wal_fsync = true; }
         else if (a == "--host" && i + 1 < argc) { host = argv[++i]; }
-        else if (a == "--port" && i + 1 < argc) { port = static_cast<uint16_t>(std::atoi(argv[++i])); }
+        else if (a == "--port" && i + 1 < argc) {
+            if (!parse_strict_uint<uint16_t>(argv[++i], port, 1, 65535)) {
+                std::cerr << "Invalid --port (expected 1..65535)\n"; return 1;
+            }
+        }
         else if (a == "--unixsocket" && i + 1 < argc) { unix_path = argv[++i]; }
-        else if (a == "--threads" && i + 1 < argc) { threads = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i]))); }
-        else if (a == "--maxmemory" && i + 1 < argc) { cfg.max_memory_bytes = parse_mem_arg(argv[++i]); }
+        else if (a == "--threads" && i + 1 < argc) {
+            if (!parse_strict_uint<uint32_t>(argv[++i], threads, 1, 256)) {
+                std::cerr << "Invalid --threads (expected 1..256)\n"; return 1;
+            }
+        }
+        else if (a == "--maxclients" && i + 1 < argc) {
+            if (!parse_strict_uint<size_t>(argv[++i], max_clients, 1, 1000000)) {
+                std::cerr << "Invalid --maxclients (expected 1..1000000)\n"; return 1;
+            }
+        }
+        else if (a == "--timeout" && i + 1 < argc) {
+            if (!parse_strict_uint<uint64_t>(argv[++i], idle_timeout_sec, 0, 2592000)) {
+                std::cerr << "Invalid --timeout (expected 0..2592000)\n"; return 1;
+            }
+        }
+        else if (a == "--maxmemory" && i + 1 < argc) {
+            if (!parse_mem_arg(argv[++i], cfg.max_memory_bytes)) {
+                std::cerr << "Invalid --maxmemory value\n"; return 1;
+            }
+        }
         else if (a == "--requirepass" && i + 1 < argc) { cfg.requirepass = argv[++i]; }
         else if (a == "--data-dir" && i + 1 < argc) { cfg.data_dir = argv[++i]; }
         else if (a == "--policy" && i + 1 < argc) {
@@ -407,19 +488,21 @@ int main(int argc, char** argv) {
     Engine engine(cfg);
 
     if (!quiet) {
-        std::cout << "[0xNB-KV v1.0.0] Listening on " << host << ":" << port
+        std::cout << "[0xNB-KV v1.0.1] Listening on " << host << ":" << port
                   << (unix_path.empty() ? "" : (" + unix:" + unix_path))
                   << " | shards=" << threads
                   << " | simd=" << (OXNB_KV_HAS_AVX2 ? "AVX2" : "Scalar")
                   << " | auth=" << (engine.auth_required() ? "ON" : "OFF")
+                  << " | wal_fsync=" << (cfg.wal_fsync ? "ON" : "OFF")
                   << " | keys_loaded=" << engine.dbsize() << std::endl;
     }
 
     std::atomic<int> startup_err{0};
     std::vector<std::thread> workers;
     workers.reserve(threads);
+    uint64_t idle_timeout_ms = idle_timeout_sec * 1000ULL;
     for (uint32_t t = 0; t < threads; ++t) {
-        workers.emplace_back(worker_loop, t, host, port, unix_path, &engine, &startup_err);
+        workers.emplace_back(worker_loop, t, host, port, unix_path, max_clients, idle_timeout_ms, &engine, &startup_err);
     }
     for (auto& w : workers) w.join();
 

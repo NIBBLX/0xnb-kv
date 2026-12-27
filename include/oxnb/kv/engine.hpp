@@ -28,12 +28,13 @@ struct EngineConfig {
     std::string requirepass;
     std::string data_dir;
     bool enable_wal = false;
+    bool wal_fsync = false;
 };
 
 struct ClientMailbox {
     uint64_t client_id = 0;
     int wakeup_fd = -1; // eventfd owned by worker thread (protected by closed flag under mtx)
-    bool resp3 = false;
+    std::atomic<bool> resp3{false};
     bool closed = false;
     std::mutex mtx;
     std::string push_buf;
@@ -91,7 +92,7 @@ public:
             load_all();
             if (cfg_.enable_wal) {
                 for (uint32_t i = 0; i < cfg_.num_shards; ++i) {
-                    shards_[i]->shard.enable_wal(wal_path(i));
+                    shards_[i]->shard.enable_wal(wal_path(i), cfg_.wal_fsync);
                 }
             }
         }
@@ -311,6 +312,11 @@ public:
             return true;
         }
         if (sess.in_multi && cmd != "QUIT") {
+            static constexpr size_t kMaxTxQueueCmds = 10000;
+            if (sess.tx_queue.size() >= kMaxTxQueueCmds) {
+                RespWriter::append_error(out, "ERR MULTI queue limit exceeded");
+                return true;
+            }
             std::vector<std::string> copy;
             copy.reserve(args.size());
             for (auto a : args) copy.emplace_back(a);
@@ -401,7 +407,7 @@ private:
         msg_r2.append("*2\r\n$10\r\ninvalidate\r\n*1\r\n");
         RespWriter::append_bulk(msg_r2, key);
         for (const auto& mb : targets) {
-            mb->enqueue_push(mb->resp3 ? msg_r3 : msg_r2);
+            mb->enqueue_push(mb->resp3.load(std::memory_order_relaxed) ? msg_r3 : msg_r2);
         }
     }
 
@@ -425,7 +431,7 @@ private:
                     RespWriter::append_error(out, "WRONGPASS invalid username-password pair or user is disabled.");
                 }
             } else if (args.size() == 3) {
-                if (!auth_required() || check_auth(args[2])) {
+                if (args[1] == "default" && (!auth_required() || check_auth(args[2]))) {
                     sess.authed = true;
                     RespWriter::append_ok(out);
                 } else {
@@ -448,7 +454,7 @@ private:
                 char opt_buf[16];
                 std::string_view opt = to_upper_cmd(args[i], opt_buf, sizeof(opt_buf));
                 if (opt == "AUTH" && i + 2 < args.size()) {
-                    if (auth_required() && !check_auth(args[i + 2])) {
+                    if (args[i + 1] != "default" || (auth_required() && !check_auth(args[i + 2]))) {
                         RespWriter::append_error(out, "WRONGPASS invalid username-password pair");
                         return true;
                     }
@@ -462,8 +468,7 @@ private:
             }
             sess.resp3 = (proto == 3);
             if (sess.mailbox) {
-                std::lock_guard<std::mutex> lk(sess.mailbox->mtx);
-                sess.mailbox->resp3 = sess.resp3;
+                sess.mailbox->resp3.store(sess.resp3, std::memory_order_relaxed);
             }
             if (sess.resp3) RespWriter::append_map_hdr(out, 5);
             else            RespWriter::append_array_hdr(out, 10);
@@ -628,7 +633,7 @@ private:
                 RespWriter::append_bulk(msg_r2, args[1]);
                 RespWriter::append_bulk(msg_r2, args[2]);
                 for (const auto& mb : receivers) {
-                    mb->enqueue_push(mb->resp3 ? msg_r3 : msg_r2);
+                    mb->enqueue_push(mb->resp3.load(std::memory_order_relaxed) ? msg_r3 : msg_r2);
                 }
             }
             RespWriter::append_int(out, static_cast<int64_t>(receivers.size()));

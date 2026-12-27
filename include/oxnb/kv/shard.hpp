@@ -110,12 +110,52 @@ struct ShardStats {
 class Shard {
 public:
     Shard() = default;
-    ~Shard() = default;
+    ~Shard() { close_wal(); }
 
     Shard(const Shard&) = delete;
     Shard& operator=(const Shard&) = delete;
-    Shard(Shard&&) noexcept = default;
-    Shard& operator=(Shard&&) noexcept = default;
+    Shard(Shard&& other) noexcept
+        : table_(std::move(other.table_)),
+          slab_(std::move(other.slab_)),
+          structs_(std::move(other.structs_)),
+          struct_free_ids_(std::move(other.struct_free_ids_)),
+          subsec_ttls_(std::move(other.subsec_ttls_)),
+          max_memory_bytes_(other.max_memory_bytes_),
+          eviction_policy_(other.eviction_policy_),
+          struct_bytes_(other.struct_bytes_),
+          expire_cursor_(other.expire_cursor_),
+          evict_cursor_(other.evict_cursor_),
+          lfu_rng_(other.lfu_rng_),
+          stats_(other.stats_),
+          wal_fd_(other.wal_fd_),
+          wal_path_(std::move(other.wal_path_)),
+          wal_fsync_(other.wal_fsync_) {
+        other.wal_fd_ = -1;
+    }
+    Shard& operator=(Shard&& other) noexcept {
+        if (this != &other) {
+            close_wal();
+            table_ = std::move(other.table_);
+            slab_ = std::move(other.slab_);
+            structs_ = std::move(other.structs_);
+            struct_free_ids_ = std::move(other.struct_free_ids_);
+            subsec_ttls_ = std::move(other.subsec_ttls_);
+            max_memory_bytes_ = other.max_memory_bytes_;
+            eviction_policy_ = other.eviction_policy_;
+            struct_bytes_ = other.struct_bytes_;
+            expire_cursor_ = other.expire_cursor_;
+            evict_cursor_ = other.evict_cursor_;
+            lfu_rng_ = other.lfu_rng_;
+            stats_ = other.stats_;
+            wal_fd_ = other.wal_fd_;
+            wal_path_ = std::move(other.wal_path_);
+            wal_fsync_ = other.wal_fsync_;
+            other.wal_fd_ = -1;
+        }
+        return *this;
+    }
+
+    void set_wal_fsync(bool enabled) noexcept { wal_fsync_ = enabled; }
 
     void configure(size_t max_memory_bytes, EvictionPolicy policy) noexcept {
         max_memory_bytes_ = max_memory_bytes;
@@ -131,7 +171,7 @@ public:
     }
     const ShardStats& stats() const noexcept { return stats_; }
 
-    // Flush all data
+    // Flush all data (truncates WAL cleanly while keeping WAL active)
     void flush() noexcept {
         table_.clear();
         slab_.clear();
@@ -139,7 +179,15 @@ public:
         struct_free_ids_.clear();
         subsec_ttls_.clear();
         struct_bytes_ = 0;
-        close_wal();
+        if (wal_fd_ >= 0 && !wal_path_.empty()) {
+            close_wal();
+            int tfd = ::open(wal_path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (tfd >= 0) {
+                ::fsync(tfd);
+                ::close(tfd);
+            }
+            wal_fd_ = ::open(wal_path_.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        }
     }
 
     // Active TTL cleanup (call periodically; samples up to `samples` slots)
@@ -301,6 +349,7 @@ public:
         }
         SlotEntry& s = table_.slot(static_cast<size_t>(idx));
         apply_ttl_to_slot(s, ttl_ms);
+        if (wal_fd_ >= 0) append_wal(3, key, {}, s.expire_at);
         return true;
     }
 
@@ -311,6 +360,7 @@ public:
         if (s.expire_at == 0 && subsec_ttls_.find(s.handle) == subsec_ttls_.end()) return false;
         s.expire_at = 0;
         subsec_ttls_.erase(s.handle);
+        if (wal_fd_ >= 0) append_wal(4, key, {}, 0);
         return true;
     }
 
@@ -414,6 +464,15 @@ public:
             hd->payload_bytes = hd->payload_bytes - old_sz + val.size();
             struct_bytes_ = struct_bytes_ - old_sz + val.size();
         }
+        if (wal_fd_ >= 0) {
+            std::string enc;
+            enc.resize(4 + field.size() + val.size());
+            uint32_t flen = static_cast<uint32_t>(field.size());
+            std::memcpy(enc.data(), &flen, 4);
+            if (!field.empty()) std::memcpy(enc.data() + 4, field.data(), field.size());
+            if (!val.empty()) std::memcpy(enc.data() + 4 + field.size(), val.data(), val.size());
+            append_wal(5, key, enc, 0);
+        }
         return true;
     }
 
@@ -504,6 +563,13 @@ public:
                 } else {
                     hd->field_ttls_ms.erase(tit);
                     results[i] = 1;
+                    if (wal_fd_ >= 0) {
+                        std::string enc(8 + f.size(), '\0');
+                        uint64_t zero = 0;
+                        std::memcpy(enc.data(), &zero, 8);
+                        std::memcpy(enc.data() + 8, f.data(), f.size());
+                        append_wal(7, key, enc, 0);
+                    }
                 }
             } else if (ttl_ms <= 0) {
                 size_t sz = fit->first.size() + fit->second.size();
@@ -512,9 +578,17 @@ public:
                 hd->fields.erase(fit);
                 hd->field_ttls_ms.erase(f);
                 results[i] = 2;
+                if (wal_fd_ >= 0) append_wal(6, key, f, 0);
             } else {
-                hd->field_ttls_ms[f] = ms_now + static_cast<uint64_t>(ttl_ms);
+                uint64_t abs_ms = ms_now + static_cast<uint64_t>(ttl_ms);
+                hd->field_ttls_ms[f] = abs_ms;
                 results[i] = 1;
+                if (wal_fd_ >= 0) {
+                    std::string enc(8 + f.size(), '\0');
+                    std::memcpy(enc.data(), &abs_ms, 8);
+                    std::memcpy(enc.data() + 8, f.data(), f.size());
+                    append_wal(7, key, enc, 0);
+                }
             }
         }
         if (hd->fields.empty()) del_key(key);
@@ -553,13 +627,18 @@ public:
         deleted = false;
         HashData* hd = find_struct<HashData>(key, ValueType::Hash, wrong_type);
         if (!hd) return !wrong_type;
-        auto it = hd->fields.find(std::string(field));
+        hd->prune_expired(struct_bytes_, wall_ms());
+        if (hd->fields.empty()) { del_key(key); return true; }
+        std::string f(field);
+        auto it = hd->fields.find(f);
         if (it != hd->fields.end()) {
             size_t sz = it->first.size() + it->second.size();
             hd->payload_bytes -= sz;
             struct_bytes_ -= (sz + 32);
+            hd->field_ttls_ms.erase(f);
             hd->fields.erase(it);
             deleted = true;
+            if (wal_fd_ >= 0) append_wal(6, key, field, 0);
             if (hd->fields.empty()) del_key(key);
         }
         return true;
@@ -599,6 +678,7 @@ public:
         ld->payload_bytes += val.size();
         struct_bytes_ += val.size() + 24;
         new_len = ld->items.size();
+        if (wal_fd_ >= 0) append_wal(left ? 8 : 9, key, val, 0);
         return true;
     }
 
@@ -617,6 +697,7 @@ public:
         }
         ld->payload_bytes -= out->size();
         struct_bytes_ -= (out->size() + 24);
+        if (wal_fd_ >= 0) append_wal(left ? 10 : 11, key, {}, 0);
         if (ld->items.empty()) del_key(key);
         return true;
     }
@@ -671,6 +752,7 @@ public:
             sd->payload_bytes += member.size();
             struct_bytes_ += member.size() + 24;
             added = true;
+            if (wal_fd_ >= 0) append_wal(12, key, member, 0);
         }
         return true;
     }
@@ -686,6 +768,7 @@ public:
             struct_bytes_ -= (it->size() + 24);
             sd->members.erase(it);
             removed = true;
+            if (wal_fd_ >= 0) append_wal(13, key, member, 0);
             if (sd->members.empty()) del_key(key);
         }
         return true;
@@ -741,6 +824,12 @@ public:
                 zd->ordered.emplace(score, m);
             }
         }
+        if (wal_fd_ >= 0) {
+            std::string enc(sizeof(double) + m.size(), '\0');
+            std::memcpy(enc.data(), &score, sizeof(double));
+            if (!m.empty()) std::memcpy(enc.data() + sizeof(double), m.data(), m.size());
+            append_wal(14, key, enc, 0);
+        }
         return true;
     }
 
@@ -757,6 +846,7 @@ public:
             struct_bytes_ -= (m.size() + 64);
             zd->scores.erase(it);
             removed = true;
+            if (wal_fd_ >= 0) append_wal(15, key, member, 0);
             if (zd->scores.empty()) del_key(key);
         }
         return true;
@@ -875,12 +965,24 @@ public:
 
     // ================= PERSISTENCE (Fork-less Atomic Snapshot + CRC32 WAL) =================
 
-    bool enable_wal(const std::string& wal_path) {
+    bool enable_wal(const std::string& wal_path, bool fsync_every_write = false) {
         close_wal();
         wal_path_ = wal_path;
-        // Replay existing WAL first if present
+        wal_fsync_ = fsync_every_write;
+        // Replay existing WAL first if present and truncate any torn/corrupt tail
         if (::access(wal_path.c_str(), F_OK) == 0) {
-            replay_wal(wal_path);
+            size_t valid_offset = 0;
+            size_t file_size = 0;
+            replay_wal(wal_path, valid_offset, file_size);
+            if (valid_offset < file_size) {
+                int tfd = ::open(wal_path.c_str(), O_WRONLY);
+                if (tfd >= 0) {
+                    if (::ftruncate(tfd, static_cast<off_t>(valid_offset)) == 0) {
+                        ::fsync(tfd);
+                    }
+                    ::close(tfd);
+                }
+            }
         }
         wal_fd_ = ::open(wal_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
         return wal_fd_ >= 0;
@@ -917,9 +1019,9 @@ public:
             append_raw(s.data(), s.size());
         };
 
-        // Header: 8-byte magic + 4-byte version + 8-byte placeholder count
+        // Header: 8-byte magic + 4-byte version (2 = includes hash field TTLs) + 8-byte placeholder count
         append_raw("OXNBKV01", 8);
-        append_u32(1U);
+        append_u32(2U);
         size_t count_pos = buf.size();
         append_u64(0ULL);
 
@@ -940,10 +1042,23 @@ public:
             } else {
                 const StructEntry* se = structs_[SlabAllocator::handle_slot(s.handle)].get();
                 if (auto* hd = std::get_if<HashData>(&se->data)) {
-                    append_u32(static_cast<uint32_t>(hd->fields.size()));
+                    uint32_t live_fields = 0;
                     for (const auto& [fk, fv] : hd->fields) {
+                        auto tit = hd->field_ttls_ms.find(fk);
+                        if (tit != hd->field_ttls_ms.end() && tit->second <= ms_now) continue;
+                        ++live_fields;
+                    }
+                    append_u32(live_fields);
+                    for (const auto& [fk, fv] : hd->fields) {
+                        uint64_t fexp = 0;
+                        auto tit = hd->field_ttls_ms.find(fk);
+                        if (tit != hd->field_ttls_ms.end()) {
+                            if (tit->second <= ms_now) continue;
+                            fexp = tit->second;
+                        }
                         append_str(fk);
                         append_str(fv);
+                        append_u64(fexp);
                     }
                 } else if (auto* ld = std::get_if<ListData>(&se->data)) {
                     append_u32(static_cast<uint32_t>(ld->items.size()));
@@ -984,6 +1099,7 @@ public:
             ::unlink(tmp.c_str());
             return false;
         }
+        fsync_parent_dir(path);
         // Truncate WAL cleanly after atomic snapshot
         if (wal_fd_ >= 0 && !wal_path_.empty()) {
             close_wal();
@@ -1015,7 +1131,7 @@ public:
         if (std::memcmp(buf.data(), "OXNBKV01", 8) != 0) return false;
         uint32_t ver = 0;
         std::memcpy(&ver, buf.data() + 8, 4);
-        if (ver != 1U) return false;
+        if (ver != 1U && ver != 2U) return false;
 
         uint32_t expected_crc = 0;
         std::memcpy(&expected_crc, buf.data() + buf.size() - 4, 4);
@@ -1045,6 +1161,7 @@ public:
         uint64_t count = 0;
         if (!read_raw(&count, 8)) return false;
         uint32_t sec_now = wall_sec();
+        uint64_t ms_now = wall_ms();
 
         for (uint64_t i = 0; i < count; ++i) {
             uint8_t t_raw = 0;
@@ -1068,7 +1185,20 @@ public:
                 for (uint32_t j = 0; j < n; ++j) {
                     std::string fk, fv;
                     if (!read_str(fk) || !read_str(fv)) return false;
-                    if (!expired) { bool c = false, wt = false; tmp.hset(key, fk, fv, c, wt); }
+                    uint64_t fexp_ms = 0;
+                    if (ver >= 2U) {
+                        if (!read_raw(&fexp_ms, 8)) return false;
+                    }
+                    if (!expired && (fexp_ms == 0 || fexp_ms > ms_now)) {
+                        bool c = false, wt = false;
+                        tmp.hset(key, fk, fv, c, wt);
+                        if (fexp_ms > ms_now) {
+                            std::vector<std::string_view> fv_list{fk};
+                            std::vector<int64_t> fres;
+                            bool fwt = false;
+                            tmp.hexpire_fields(key, fv_list, static_cast<int64_t>(fexp_ms - ms_now), false, fres, fwt);
+                        }
+                    }
                 }
                 if (!expired && exp_sec > 0) tmp.expire_key(key, static_cast<int64_t>(exp_sec - sec_now) * 1000LL);
             } else if (vt == ValueType::List) {
@@ -1108,10 +1238,12 @@ public:
         // Commit swap cleanly
         int saved_wal_fd = wal_fd_;
         std::string saved_wal_path = std::move(wal_path_);
+        bool saved_wal_fsync = wal_fsync_;
         wal_fd_ = -1;
         *this = std::move(tmp);
         wal_fd_ = saved_wal_fd;
         wal_path_ = std::move(saved_wal_path);
+        wal_fsync_ = saved_wal_fsync;
         return true;
     }
 
@@ -1153,6 +1285,17 @@ private:
 
     int wal_fd_ = -1;
     std::string wal_path_;
+    bool wal_fsync_ = false;
+
+    static void fsync_parent_dir(const std::string& path) noexcept {
+        size_t slash = path.find_last_of('/');
+        std::string dir = (slash == std::string::npos) ? "." : (slash == 0 ? "/" : path.substr(0, slash));
+        int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+        if (dfd >= 0) {
+            ::fsync(dfd);
+            ::close(dfd);
+        }
+    }
 
     // Key extraction for SwissTable
     std::string_view entry_key(const SlotEntry& s) const noexcept {
@@ -1400,25 +1543,46 @@ private:
         if (vlen > 0) crc = crc32_ieee(val.data(), vlen, crc);
         std::memcpy(hdr + 17, &crc, 4);
 
-        // Write header + payload
-        auto write_all = [&](const void* p, size_t n) {
-            const uint8_t* b = static_cast<const uint8_t*>(p);
+        size_t total = sizeof(hdr) + klen + vlen;
+        auto write_buf = [&](const uint8_t* p, size_t n) -> bool {
             size_t off = 0;
             while (off < n) {
-                ssize_t w = ::write(wal_fd_, b + off, n - off);
+                ssize_t w = ::write(wal_fd_, p + off, n - off);
                 if (w <= 0) {
                     if (w < 0 && errno == EINTR) continue;
-                    return;
+                    return false;
                 }
                 off += static_cast<size_t>(w);
             }
+            return true;
         };
-        write_all(hdr, sizeof(hdr));
-        if (klen > 0) write_all(key.data(), klen);
-        if (vlen > 0) write_all(val.data(), vlen);
+
+        bool ok = false;
+        if (total <= 4096) {
+            uint8_t stack_buf[4096];
+            std::memcpy(stack_buf, hdr, sizeof(hdr));
+            if (klen > 0) std::memcpy(stack_buf + sizeof(hdr), key.data(), klen);
+            if (vlen > 0) std::memcpy(stack_buf + sizeof(hdr) + klen, val.data(), vlen);
+            ok = write_buf(stack_buf, total);
+        } else {
+            try {
+                std::vector<uint8_t> heap_buf(total);
+                std::memcpy(heap_buf.data(), hdr, sizeof(hdr));
+                if (klen > 0) std::memcpy(heap_buf.data() + sizeof(hdr), key.data(), klen);
+                if (vlen > 0) std::memcpy(heap_buf.data() + sizeof(hdr) + klen, val.data(), vlen);
+                ok = write_buf(heap_buf.data(), total);
+            } catch (...) {
+                ok = false;
+            }
+        }
+        if (ok && wal_fsync_) {
+            ::fsync(wal_fd_);
+        }
     }
 
-    size_t replay_wal(const std::string& path) {
+    size_t replay_wal(const std::string& path, size_t& out_valid_offset, size_t& out_file_size) {
+        out_valid_offset = 0;
+        out_file_size = 0;
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) return 0;
         std::vector<uint8_t> buf;
@@ -1434,11 +1598,13 @@ private:
             buf.insert(buf.end(), chunk, chunk + r);
         }
         ::close(fd);
+        out_file_size = buf.size();
 
         size_t pos = 0;
         size_t replayed = 0;
         uint32_t sec_now = wall_sec();
-        while (pos + 21 <= buf.size()) {
+        uint64_t ms_now = wall_ms();
+        while (buf.size() - pos >= 21) {
             uint32_t magic = 0;
             std::memcpy(&magic, buf.data() + pos, 4);
             if (magic != 0x4B565731U) break;
@@ -1448,7 +1614,8 @@ private:
             std::memcpy(&klen, buf.data() + pos + 9, 4);
             std::memcpy(&vlen, buf.data() + pos + 13, 4);
             std::memcpy(&expected_crc, buf.data() + pos + 17, 4);
-            if (pos + 21 + klen + vlen > buf.size()) break; // torn tail -> stop cleanly
+            size_t rem = buf.size() - pos - 21;
+            if (klen > rem || vlen > rem - klen) break; // torn tail -> stop cleanly
 
             uint32_t crc = crc32_ieee(buf.data() + pos + 4, 13);
             if (klen > 0) crc = crc32_ieee(buf.data() + pos + 21, klen, crc);
@@ -1457,18 +1624,112 @@ private:
 
             std::string_view key(reinterpret_cast<const char*>(buf.data() + pos + 21), klen);
             std::string_view val(reinterpret_cast<const char*>(buf.data() + pos + 21 + klen), vlen);
-            if (op == 1) {
-                if (exp_sec == 0 || exp_sec > sec_now) {
-                    SetOptions opts;
-                    if (exp_sec > 0) opts.ttl_ms = static_cast<int64_t>(exp_sec - sec_now) * 1000LL;
-                    set_string(key, val, opts);
+            switch (op) {
+                case 1: // SET
+                    if (exp_sec == 0 || exp_sec > sec_now) {
+                        SetOptions opts;
+                        if (exp_sec > 0) opts.ttl_ms = static_cast<int64_t>(exp_sec - sec_now) * 1000LL;
+                        set_string(key, val, opts);
+                    }
+                    break;
+                case 2: // DEL
+                    del_key(key);
+                    break;
+                case 3: // EXPIRE
+                    if (exp_sec == 0 || exp_sec <= sec_now) {
+                        del_key(key);
+                    } else {
+                        expire_key(key, static_cast<int64_t>(exp_sec - sec_now) * 1000LL);
+                    }
+                    break;
+                case 4: // PERSIST
+                    persist_key(key);
+                    break;
+                case 5: // HSET ([u32 flen][field][fval])
+                    if (val.size() >= 4) {
+                        uint32_t flen = 0;
+                        std::memcpy(&flen, val.data(), 4);
+                        if (flen <= val.size() - 4) {
+                            std::string_view f(val.data() + 4, flen);
+                            std::string_view fv(val.data() + 4 + flen, val.size() - 4 - flen);
+                            bool cr = false, wt = false;
+                            hset(key, f, fv, cr, wt);
+                        }
+                    }
+                    break;
+                case 6: { // HDEL
+                    bool del = false, wt = false;
+                    hdel(key, val, del, wt);
+                    break;
                 }
-            } else if (op == 2) {
-                del_key(key);
+                case 7: // HEXPIRE_FIELD ([u64 abs_exp_ms][field])
+                    if (val.size() >= 8) {
+                        uint64_t abs_ms = 0;
+                        std::memcpy(&abs_ms, val.data(), 8);
+                        std::string_view f(val.data() + 8, val.size() - 8);
+                        std::vector<std::string_view> fl{f};
+                        std::vector<int64_t> fres;
+                        bool wt = false;
+                        if (abs_ms == 0) {
+                            hexpire_fields(key, fl, 0, true, fres, wt);
+                        } else if (abs_ms <= ms_now) {
+                            hexpire_fields(key, fl, 0, false, fres, wt);
+                        } else {
+                            hexpire_fields(key, fl, static_cast<int64_t>(abs_ms - ms_now), false, fres, wt);
+                        }
+                    }
+                    break;
+                case 8: { // LPUSH
+                    size_t nl = 0; bool wt = false;
+                    lpush_rpush(key, val, true, nl, wt);
+                    break;
+                }
+                case 9: { // RPUSH
+                    size_t nl = 0; bool wt = false;
+                    lpush_rpush(key, val, false, nl, wt);
+                    break;
+                }
+                case 10: { // LPOP
+                    std::optional<std::string> out; bool wt = false;
+                    lpop_rpop(key, true, out, wt);
+                    break;
+                }
+                case 11: { // RPOP
+                    std::optional<std::string> out; bool wt = false;
+                    lpop_rpop(key, false, out, wt);
+                    break;
+                }
+                case 12: { // SADD
+                    bool ad = false, wt = false;
+                    sadd(key, val, ad, wt);
+                    break;
+                }
+                case 13: { // SREM
+                    bool rm = false, wt = false;
+                    srem(key, val, rm, wt);
+                    break;
+                }
+                case 14: // ZADD ([double score][member])
+                    if (val.size() >= sizeof(double)) {
+                        double sc = 0.0;
+                        std::memcpy(&sc, val.data(), sizeof(double));
+                        std::string_view mem(val.data() + sizeof(double), val.size() - sizeof(double));
+                        bool ad = false, wt = false;
+                        zadd(key, sc, mem, ad, wt);
+                    }
+                    break;
+                case 15: { // ZREM
+                    bool rm = false, wt = false;
+                    zrem(key, val, rm, wt);
+                    break;
+                }
+                default:
+                    break;
             }
-            pos += 21 + klen + vlen;
+            pos += 21 + static_cast<size_t>(klen) + static_cast<size_t>(vlen);
             ++replayed;
         }
+        out_valid_offset = pos;
         return replayed;
     }
 };

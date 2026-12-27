@@ -1,5 +1,6 @@
 CXX      := g++
-CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Werror -march=native -Iinclude -pthread
+ARCH_FLAGS ?= -march=native
+CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Werror $(ARCH_FLAGS) -Iinclude -pthread
 SANFLAGS := -std=c++20 -O1 -g -Wall -Wextra -Werror -Iinclude -pthread
 SCALAR_FLAGS := -std=c++20 -O3 -Wall -Wextra -Werror -mno-avx2 -Iinclude -pthread
 

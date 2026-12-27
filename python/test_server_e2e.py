@@ -225,7 +225,20 @@ def test_server_e2e_and_fuzz():
             pub_s.sendall(resp_cmd("EXEC"))
             assert read_resp(pub_s) == ("array", [("simple", "OK"), ("int", 11)])
 
-        print("[PASS] Server E2E + Pub/Sub + CLIENT TRACKING + MULTI/EXEC + Fuzz + Crash Reload")
+        # 9. Security Regressions: *1048576 OOM DoS defense + strict AUTH username
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+            s.sendall(b"*1048576\r\n")
+            time.sleep(0.05)
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+            s.sendall(resp_cmd("AUTH", "notdefault", pw))
+            res = read_resp(s)
+            assert res[0] == "error" and "WRONGPASS" in res[1], res
+            s.sendall(resp_cmd("AUTH", "default", pw))
+            assert read_resp(s) == ("simple", "OK")
+            s.sendall(resp_cmd("PING"))
+            assert read_resp(s) == ("simple", "PONG")
+
+        print("[PASS] Server E2E + Pub/Sub + CLIENT TRACKING + MULTI/EXEC + Fuzz + Crash Reload + Security")
     finally:
         proc.terminate()
         try:

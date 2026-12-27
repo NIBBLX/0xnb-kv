@@ -1,3 +1,4 @@
+#include <sys/stat.h>
 #include "oxnb/kv/engine.hpp"
 
 #include <cassert>
@@ -355,6 +356,182 @@ static void test_advanced_features() {
     std::cout << "[PASS] test_advanced_features\n";
 }
 
+
+void test_security_and_durability_regressions() {
+    // 1. HIGH-01: RESP parser pre-allocation OOM defense & inline >64KB cap
+    {
+        std::vector<std::string_view> args;
+        size_t consumed = 0;
+        const char* bomb = "*1048576\r\n";
+        auto st = RespParser::parse_one(bomb, std::strlen(bomb), args, consumed);
+        CHECK(st == RespParseStatus::Incomplete);
+        CHECK(args.capacity() <= 16);
+
+        std::string huge_inline(70000, 'A');
+        huge_inline.push_back('\n');
+        st = RespParser::parse_one(huge_inline.data(), huge_inline.size(), args, consumed);
+        CHECK(st == RespParseStatus::Error);
+    }
+
+    // 2. CRIT-01: Double-restart torn WAL recovery (corrupt tail must be truncated)
+    std::string dir = "/tmp/oxnb_kv_reg_" + std::to_string(::getpid());
+    ::mkdir(dir.c_str(), 0755);
+    std::string wal_file = dir + "/shard_0.wal";
+    ::unlink(wal_file.c_str());
+
+    {
+        EngineConfig cfg;
+        cfg.num_shards = 1;
+        cfg.data_dir = dir;
+        cfg.enable_wal = true;
+        cfg.wal_fsync = true;
+        Engine eng(cfg);
+        CHECK(eng.set("before_crash", "v1"));
+    }
+    // Append garbage torn tail to WAL
+    {
+        int fd = ::open(wal_file.c_str(), O_WRONLY | O_APPEND);
+        CHECK(fd >= 0);
+        const char junk[] = "\x31\x57\x56\x4b\x01\x00\x00\x00\x00\xff\xff\x00\x00";
+        ssize_t w = ::write(fd, junk, sizeof(junk) - 1);
+        CHECK(w == static_cast<ssize_t>(sizeof(junk) - 1));
+        ::close(fd);
+    }
+    // Restart 1: recovers "before_crash", truncates torn tail, writes "after_restart1"
+    {
+        EngineConfig cfg;
+        cfg.num_shards = 1;
+        cfg.data_dir = dir;
+        cfg.enable_wal = true;
+        cfg.wal_fsync = true;
+        Engine eng(cfg);
+        CHECK(eng.get("before_crash") == std::optional<std::string>("v1"));
+        CHECK(eng.set("after_restart1", "v2"));
+    }
+    // Restart 2: MUST recover BOTH "before_crash" AND "after_restart1"
+    {
+        EngineConfig cfg;
+        cfg.num_shards = 1;
+        cfg.data_dir = dir;
+        cfg.enable_wal = true;
+        Engine eng(cfg);
+        CHECK(eng.get("before_crash") == std::optional<std::string>("v1"));
+        CHECK(eng.get("after_restart1") == std::optional<std::string>("v2"));
+    }
+
+    // 3. CRIT-02 & NEW-04: All-type WAL replay + FLUSHALL WAL truncation
+    {
+        EngineConfig cfg;
+        cfg.num_shards = 1;
+        cfg.data_dir = dir;
+        cfg.enable_wal = true;
+        Engine eng(cfg);
+        ClientSessionState sess;
+        auto exec = [&](const std::vector<std::string>& parts) {
+            std::vector<std::string_view> svs;
+            for (const auto& p : parts) svs.emplace_back(p);
+            std::string out;
+            eng.execute_resp(svs, sess, out);
+            return out;
+        };
+        CHECK(exec({"FLUSHALL"}) == "+OK\r\n");
+        CHECK(exec({"HSET", "h1", "f1", "val1", "f2", "val2"}) == ":2\r\n");
+        CHECK(exec({"HDEL", "h1", "f2"}) == ":1\r\n");
+        CHECK(exec({"RPUSH", "l1", "a", "b", "c"}) == ":3\r\n");
+        CHECK(exec({"LPOP", "l1"}) == "$1\r\na\r\n");
+        CHECK(exec({"SADD", "s1", "m1", "m2"}) == ":2\r\n");
+        CHECK(exec({"SREM", "s1", "m1"}) == ":1\r\n");
+        CHECK(exec({"ZADD", "z1", "10.5", "p1", "20.5", "p2"}) == ":2\r\n");
+        CHECK(exec({"ZREM", "z1", "p1"}) == ":1\r\n");
+        CHECK(exec({"SET", "k_exp", "alive", "EX", "3600"}) == "+OK\r\n");
+        CHECK(exec({"PERSIST", "k_exp"}) == ":1\r\n");
+    }
+    // Restart 3: flushed keys must NOT resurrect; all struct mutations MUST survive
+    {
+        EngineConfig cfg;
+        cfg.num_shards = 1;
+        cfg.data_dir = dir;
+        cfg.enable_wal = true;
+        Engine eng(cfg);
+        ClientSessionState sess;
+        auto exec = [&](const std::vector<std::string>& parts) {
+            std::vector<std::string_view> svs;
+            for (const auto& p : parts) svs.emplace_back(p);
+            std::string out;
+            eng.execute_resp(svs, sess, out);
+            return out;
+        };
+        CHECK(!eng.get("before_crash").has_value());
+        CHECK(!eng.get("after_restart1").has_value());
+        CHECK(exec({"HGET", "h1", "f1"}) == "$4\r\nval1\r\n");
+        CHECK(exec({"HGET", "h1", "f2"}) == "$-1\r\n");
+        CHECK(exec({"LRANGE", "l1", "0", "-1"}) == "*2\r\n$1\r\nb\r\n$1\r\nc\r\n");
+        CHECK(exec({"SISMEMBER", "s1", "m1"}) == ":0\r\n");
+        CHECK(exec({"SISMEMBER", "s1", "m2"}) == ":1\r\n");
+        CHECK(exec({"ZSCORE", "z1", "p1"}) == "$-1\r\n");
+        CHECK(exec({"ZSCORE", "z1", "p2"}) == "$4\r\n20.5\r\n");
+        CHECK(exec({"TTL", "k_exp"}) == ":-1\r\n");
+
+        // 4. NEW-01 & NEW-02: Snapshot v2 Hash-Field TTL persistence + HDEL TTL cleanup
+        CHECK(exec({"HSET", "h_ttl", "keep", "1", "ephemeral", "2", "delme", "3"}) == ":3\r\n");
+        CHECK(exec({"HPEXPIRE", "h_ttl", "250", "FIELDS", "2", "ephemeral", "delme"}) == "*2\r\n:1\r\n:1\r\n");
+        CHECK(exec({"HDEL", "h_ttl", "delme"}) == ":1\r\n");
+        CHECK(eng.save_all());
+    }
+    {
+        EngineConfig cfg;
+        cfg.num_shards = 1;
+        cfg.data_dir = dir;
+        cfg.enable_wal = false;
+        Engine eng(cfg);
+        ClientSessionState sess;
+        auto exec = [&](const std::vector<std::string>& parts) {
+            std::vector<std::string_view> svs;
+            for (const auto& p : parts) svs.emplace_back(p);
+            std::string out;
+            eng.execute_resp(svs, sess, out);
+            return out;
+        };
+        CHECK(exec({"HGET", "h_ttl", "keep"}) == "$1\r\n1\r\n");
+        CHECK(exec({"HGET", "h_ttl", "ephemeral"}) == "$1\r\n2\r\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK(exec({"HGET", "h_ttl", "ephemeral"}) == "$-1\r\n");
+        CHECK(exec({"HGET", "h_ttl", "keep"}) == "$1\r\n1\r\n");
+    }
+
+    // 5. MED-01 & MED-02: AUTH username validation + MULTI queue cap (10000)
+    {
+        EngineConfig cfg;
+        cfg.num_shards = 1;
+        cfg.requirepass = "s3cr3t";
+        Engine eng(cfg);
+        ClientSessionState sess;
+        sess.authed = false;
+        auto exec = [&](const std::vector<std::string>& parts) {
+            std::vector<std::string_view> svs;
+            for (const auto& p : parts) svs.emplace_back(p);
+            std::string out;
+            eng.execute_resp(svs, sess, out);
+            return out;
+        };
+        CHECK(exec({"AUTH", "hacker", "s3cr3t"}).rfind("-WRONGPASS", 0) == 0);
+        CHECK(exec({"HELLO", "3", "AUTH", "hacker", "s3cr3t"}).rfind("-WRONGPASS", 0) == 0);
+        CHECK(exec({"AUTH", "default", "s3cr3t"}) == "+OK\r\n");
+
+        CHECK(exec({"MULTI"}) == "+OK\r\n");
+        for (int i = 0; i < 10000; ++i) {
+            CHECK(exec({"PING"}) == "+QUEUED\r\n");
+        }
+        CHECK(exec({"PING"}).rfind("-ERR MULTI queue limit exceeded", 0) == 0);
+        CHECK(exec({"DISCARD"}) == "+OK\r\n");
+    }
+
+    ::unlink((dir + "/shard_0.snap").c_str());
+    ::unlink(wal_file.c_str());
+    ::rmdir(dir.c_str());
+    std::cout << "[PASS] test_security_and_durability_regressions\n";
+}
+
 int main() {
     std::cout << "Running 0xNB-KV Unit & Stress Suite (SIMD="
               << (OXNB_KV_HAS_AVX2 ? "AVX2" : "Scalar") << ")...\n";
@@ -368,6 +545,7 @@ int main() {
     test_resp_parser_and_auth();
     test_multithread_stress();
     test_advanced_features();
-    std::cout << "ALL 10/10 TEST SUITES PASSED!\n";
+    test_security_and_durability_regressions();
+    std::cout << "ALL 11/11 TEST SUITES PASSED!\n";
     return 0;
 }
