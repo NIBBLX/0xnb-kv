@@ -2,10 +2,8 @@
 
 **Zero-Dependency Pure C++20 Multi-Core RESP2/RESP3 Key-Value, Sandboxed Lua, and AVX2 AI Vector Engine**
 
-[[https://img.shields.io/badge/License-Apache--2.0-blue.svg]](LICENSE)
-[[https://img.shields.io/badge/C%2B%2B-20-00599C.svg]]()
-[[https://img.shields.io/badge/External%20Dependencies-0-brightgreen.svg]]()
-[[https://img.shields.io/badge/Verification-6%2F6%20Gates%20Passed-success.svg]]()
+`Apache-2.0` · `C++20` · `0 External Dependencies` · `6/6 Verification Gates Passed`
+
 
 `0xNB-KV` is a clean-room, single-binary, zero-dependency C++20 in-memory data store built by **NIBBLX**. It combines a shared-nothing Swiss-table + slab-allocated storage core with a hardened clean-room Lua scripting engine (`0xNB-Lua`), AVX2 SIMD vector similarity search, HyperLogLog, Bitmaps, Streams, Geospatial indexing, CRC32 group-commit WAL durability, and circular-backlog `PSYNC` replication — all with **zero third-party libraries**.
 
