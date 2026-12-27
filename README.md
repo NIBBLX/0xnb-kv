@@ -88,6 +88,9 @@ docker compose up --build -d
 - **Embedded 1-Thread:** `2.05 M SET/sec` (`488.49 ns/op`) | `3.20 M GET/sec` (`312.38 ns/op`)
 - **Embedded Multi-Thread Scaling:** `3.05 M` (1T) → `5.05 M` (2T) → `8.07 M` (4T) → **`14.06 M GET/sec`** (8T)
 - **Live TCP (`--wal-fsync`, single Python client pipelined):** **`178,541 SET/sec`**
+| Live TCP Pipelined (1 Client, RAM-only, 100k batch) | **1.97 M SET/sec** · **2.24 M GET/sec** |
+| Live TCP Pipelined (4 Clients, 4 Shards, RAM-only) | **2.40 M SET/sec** · **3.76 M GET/sec** |
+| Live 15-Task E2E Scoreboard (`--wal-fsync`, 127.0.0.1:6379) | **15/15 WON** (0 failed, 9,933 durable SET/sec) |
 
 ### Intel Xeon Platinum 8481C (2-vCPU VM)
 - **Embedded 1-Thread:** `4.52 M SET/sec` (`221.39 ns/op`) | `4.86 M GET/sec` (`205.61 ns/op`)
