@@ -117,6 +117,98 @@ struct RespParser {
         }
     }
 
+    // Zero-allocation append variant: appends parsed string_views to `flat_args`
+    // without clearing existing entries, setting `arg_count` to the number appended.
+    static RespParseStatus parse_one_append(const char* data, size_t len,
+                                            std::vector<std::string_view>& flat_args,
+                                            size_t& arg_count,
+                                            size_t& consumed) noexcept {
+        const size_t base_sz = flat_args.size();
+        arg_count = 0;
+        consumed = 0;
+        if (len == 0) return RespParseStatus::Incomplete;
+
+        try {
+            if (data[0] == '*') {
+                const char* crlf = find_crlf(data, len);
+                if (!crlf) return RespParseStatus::Incomplete;
+
+                int64_t argc = 0;
+                auto [p, ec] = std::from_chars(data + 1, crlf, argc);
+                if (ec != std::errc{} || p != crlf || argc < 0 || static_cast<size_t>(argc) > kMaxArgs) {
+                    return RespParseStatus::Error;
+                }
+                size_t pos = static_cast<size_t>(crlf - data) + 2;
+                if (argc == 0) {
+                    consumed = pos;
+                    return RespParseStatus::Ok;
+                }
+
+                for (int64_t i = 0; i < argc; ++i) {
+                    if (pos >= len) { flat_args.resize(base_sz); return RespParseStatus::Incomplete; }
+                    if (data[pos] != '$') { flat_args.resize(base_sz); return RespParseStatus::Error; }
+                    const char* lc = find_crlf(data + pos, len - pos);
+                    if (!lc) { flat_args.resize(base_sz); return RespParseStatus::Incomplete; }
+
+                    int64_t blen = 0;
+                    auto [bp, bec] = std::from_chars(data + pos + 1, lc, blen);
+                    if (bec != std::errc{} || bp != lc || blen < 0 || static_cast<size_t>(blen) > kMaxBulkLen) {
+                        flat_args.resize(base_sz);
+                        return RespParseStatus::Error;
+                    }
+                    size_t data_start = static_cast<size_t>(lc - data) + 2;
+                    if (static_cast<size_t>(blen) > len - data_start ||
+                        len - data_start - static_cast<size_t>(blen) < 2) {
+                        flat_args.resize(base_sz);
+                        return RespParseStatus::Incomplete;
+                    }
+                    size_t needed = data_start + static_cast<size_t>(blen) + 2;
+                    if (data[data_start + static_cast<size_t>(blen)] != '\r' ||
+                        data[data_start + static_cast<size_t>(blen) + 1] != '\n') {
+                        flat_args.resize(base_sz);
+                        return RespParseStatus::Error;
+                    }
+                    flat_args.emplace_back(data + data_start, static_cast<size_t>(blen));
+                    pos = needed;
+                }
+                arg_count = flat_args.size() - base_sz;
+                consumed = pos;
+                return RespParseStatus::Ok;
+            }
+
+            // Inline command
+            const char* nl = static_cast<const char*>(std::memchr(data, '\n', len));
+            if (!nl) {
+                if (len > kMaxInlineLen) return RespParseStatus::Error;
+                return RespParseStatus::Incomplete;
+            }
+            size_t line_len = static_cast<size_t>(nl - data);
+            if (line_len > kMaxInlineLen) return RespParseStatus::Error;
+            consumed = line_len + 1;
+            if (line_len > 0 && data[line_len - 1] == '\r') --line_len;
+
+            size_t i = 0;
+            while (i < line_len) {
+                while (i < line_len && (data[i] == ' ' || data[i] == '\t')) ++i;
+                if (i >= line_len) break;
+                size_t start = i;
+                while (i < line_len && data[i] != ' ' && data[i] != '\t') ++i;
+                if (flat_args.size() - base_sz >= kMaxArgs) {
+                    flat_args.resize(base_sz);
+                    return RespParseStatus::Error;
+                }
+                flat_args.emplace_back(data + start, i - start);
+            }
+            arg_count = flat_args.size() - base_sz;
+            return RespParseStatus::Ok;
+        } catch (const std::bad_alloc&) {
+            flat_args.resize(base_sz);
+            arg_count = 0;
+            consumed = 0;
+            return RespParseStatus::Error;
+        }
+    }
+
 private:
     static inline const char* find_crlf(const char* p, size_t len) noexcept {
         if (len < 2) return nullptr;

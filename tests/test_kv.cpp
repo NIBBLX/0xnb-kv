@@ -637,6 +637,123 @@ void test_v2_enterprise_features() {
     std::cout << "[PASS] test_v2_enterprise_features\n";
 }
 
+
+static void test_v3_server_top_features() {
+    // 1. Zero-allocation flat arena RespParser::parse_one_append
+    {
+        std::string wire =
+            "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n"
+            "*2\r\n$3\r\nGET\r\n$2\r\nk1\r\n";
+        std::vector<std::string_view> flat;
+        size_t off = 0, cnt = 0, consumed = 0;
+        CHECK(RespParser::parse_one_append(wire.data() + off, wire.size() - off, flat, cnt, consumed) == RespParseStatus::Ok);
+        CHECK(cnt == 3 && flat.size() == 3 && flat[0] == "SET" && flat[1] == "k1" && flat[2] == "v1");
+        off += consumed;
+        CHECK(RespParser::parse_one_append(wire.data() + off, wire.size() - off, flat, cnt, consumed) == RespParseStatus::Ok);
+        CHECK(cnt == 2 && flat.size() == 5 && flat[3] == "GET" && flat[4] == "k1");
+
+        // OOM bomb rejected cleanly without mutating flat_args
+        std::string bomb = "*1048576\r\n$1\r\na\r\n";
+        size_t before = flat.size();
+        CHECK(RespParser::parse_one_append(bomb.data(), bomb.size(), flat, cnt, consumed) == RespParseStatus::Incomplete);
+        CHECK(flat.size() == before);
+    }
+
+    // 2. Zero-copy Shard::get_string_into_resp (RESP2 + RESP3 + WRONGTYPE)
+    {
+        Shard sh;
+        sh.set_string("zk", "hello-zero-copy");
+        std::string out;
+        bool wt = false;
+        CHECK(sh.get_string_into_resp("zk", false, out, wt));
+        CHECK(!wt && out == "$15\r\nhello-zero-copy\r\n");
+        out.clear();
+        CHECK(sh.get_string_into_resp("missing", false, out, wt));
+        CHECK(!wt && out == "$-1\r\n");
+        out.clear();
+        CHECK(sh.get_string_into_resp("missing", true, out, wt));
+        CHECK(!wt && out == "_\r\n");
+        bool added = false; sh.sadd("zlist", "a", added, wt);
+        out.clear();
+        CHECK(!sh.get_string_into_resp("zlist", false, out, wt));
+        CHECK(wt);
+    }
+
+    // 3. PSYNC circular replication backlog (+FULLRESYNC + partial +CONTINUE delta + fallback)
+    {
+        EngineConfig cfg;
+        cfg.num_shards = 8; // Striped multi-shard
+        cfg.repl_backlog_bytes = 4096;
+        Engine eng(cfg);
+
+        auto mb = eng.register_client(-1);
+        ClientSessionState sess;
+        sess.authed = true;
+        sess.mailbox = mb;
+
+        auto exec = [&](std::initializer_list<std::string_view> parts) {
+            std::vector<std::string_view> svs(parts);
+            std::string out;
+            eng.execute_resp(svs, sess, out);
+            return out;
+        };
+
+        // HELLO 3 reports v3.0.0
+        CHECK(exec({"HELLO", "3"}).find("3.0.0") != std::string::npos);
+
+        // Initial REPLSYNC activates backlog & returns +FULLRESYNC <repl_id> <offset>
+        CHECK(exec({"SET", "base", "v0"}) == "+OK\r\n");
+        std::string full = exec({"REPLSYNC"});
+        CHECK(full.starts_with("+FULLRESYNC " + eng.repl_id() + " "));
+        CHECK(full.find("base") != std::string::npos);
+        uint64_t off_after_full = eng.repl_offset();
+
+        // Simulate replica disconnect, then write 2 mutations while disconnected
+        eng.unregister_client(mb);
+        auto writer_mb = eng.register_client(-1);
+        ClientSessionState wsess;
+        wsess.authed = true;
+        wsess.mailbox = writer_mb;
+        {
+            std::string o;
+            eng.execute_resp(std::vector<std::string_view>{"SET", "delta1", "val1"}, wsess, o);
+            CHECK(o == "+OK\r\n");
+            o.clear();
+            eng.execute_resp(std::vector<std::string_view>{"SET", "delta2", "val2"}, wsess, o);
+            CHECK(o == "+OK\r\n");
+        }
+        CHECK(eng.repl_offset() > off_after_full);
+
+        // Replica reconnects and sends PSYNC <repl_id> <off_after_full> -> MUST get +CONTINUE + ONLY delta!
+        auto mb2 = eng.register_client(-1);
+        ClientSessionState sess2;
+        sess2.authed = true;
+        sess2.mailbox = mb2;
+        std::string off_str = std::to_string(off_after_full);
+        std::string cont;
+        eng.execute_resp(std::vector<std::string_view>{"PSYNC", eng.repl_id(), off_str}, sess2, cont);
+        CHECK(cont.starts_with("+CONTINUE " + eng.repl_id() + " "));
+        CHECK(cont.find("delta1") != std::string::npos);
+        CHECK(cont.find("delta2") != std::string::npos);
+        CHECK(cont.find("base") == std::string::npos); // Only missed delta, NOT full dump!
+
+        // Wrong repl_id -> MUST fall back to +FULLRESYNC
+        std::string fallback;
+        eng.execute_resp(std::vector<std::string_view>{"PSYNC", "0000000000000000000000000000000000000000", "0"}, sess2, fallback);
+        CHECK(fallback.starts_with("+FULLRESYNC " + eng.repl_id() + " "));
+        CHECK(fallback.find("base") != std::string::npos);
+
+        // active_expire_tick_worker covers striped shards cleanly
+        eng.active_expire_tick_worker(0, 2, 10);
+        eng.active_expire_tick_worker(1, 2, 10);
+
+        eng.unregister_client(mb2);
+        eng.unregister_client(writer_mb);
+    }
+
+    std::cout << "[PASS] test_v3_server_top_features\n";
+}
+
 int main() {
     std::cout << "Running 0xNB-KV Unit & Stress Suite (SIMD="
               << (OXNB_KV_HAS_AVX2 ? "AVX2" : "Scalar") << ")...\n";
@@ -652,6 +769,7 @@ int main() {
     test_advanced_features();
     test_security_and_durability_regressions();
     test_v2_enterprise_features();
-    std::cout << "ALL 12/12 TEST SUITES PASSED!\n";
+    test_v3_server_top_features();
+    std::cout << "ALL 13/13 TEST SUITES PASSED!\n";
     return 0;
 }

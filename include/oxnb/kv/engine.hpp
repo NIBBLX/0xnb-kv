@@ -19,6 +19,8 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
+#include <random>
+#include <span>
 #include <vector>
 
 namespace oxnb::kv {
@@ -36,12 +38,14 @@ struct EngineConfig {
     bool is_replica = false;
     std::string replica_host;
     uint16_t replica_port = 0;
+    size_t repl_backlog_bytes = 4ULL * 1024ULL * 1024ULL; // 4 MiB circular PSYNC backlog
 };
 
 struct ClientMailbox {
     uint64_t client_id = 0;
     int wakeup_fd = -1; // eventfd owned by worker thread (protected by closed flag under mtx)
     std::atomic<bool> resp3{false};
+    std::atomic<bool> has_push{false};
     bool closed = false;
     std::mutex mtx;
     std::string push_buf;
@@ -52,6 +56,7 @@ struct ClientMailbox {
             std::lock_guard<std::mutex> lk(mtx);
             if (closed) return;
             push_buf.append(data);
+            has_push.store(true, std::memory_order_release);
             wfd = wakeup_fd;
         }
         if (wfd >= 0) {
@@ -62,11 +67,13 @@ struct ClientMailbox {
     }
 
     void drain_into(std::string& dst) {
+        if (!has_push.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lk(mtx);
         if (!push_buf.empty()) {
             dst.append(push_buf);
             push_buf.clear();
         }
+        has_push.store(false, std::memory_order_release);
     }
 
     void mark_closed() {
@@ -92,6 +99,7 @@ public:
     explicit Engine(EngineConfig cfg = {})
         : cfg_(std::move(cfg)), acl_(cfg_.requirepass) {
         if (cfg_.num_shards == 0) cfg_.num_shards = 1;
+        init_repl_id();
         shards_.reserve(cfg_.num_shards);
         size_t per_shard_mem = cfg_.max_memory_bytes / cfg_.num_shards;
         for (uint32_t i = 0; i < cfg_.num_shards; ++i) {
@@ -181,6 +189,7 @@ public:
             client_tracked_keys_.erase(p2p);
         }
         p2p_clients_.erase(cid);
+        sync_broker_atomics_locked();
     }
 
     // Direct C++ Embedded API (30-60 ns hot path!)
@@ -250,6 +259,17 @@ public:
         shards_[shard_idx]->shard.active_expire_cycle(samples);
     }
 
+    void active_expire_tick_worker(uint32_t worker_id, uint32_t num_workers, size_t samples = 20) {
+        if (num_workers == 0) return;
+        for (uint32_t sid = worker_id; sid < cfg_.num_shards; sid += num_workers) {
+            OptLock lk(shards_[sid]->mtx, !(cfg_.single_threaded && cfg_.num_shards == 1));
+            shards_[sid]->shard.active_expire_cycle(samples);
+        }
+    }
+
+    const std::string& repl_id() const noexcept { return repl_id_; }
+    uint64_t repl_offset() const noexcept { return repl_offset_atomic_.load(std::memory_order_acquire); }
+
     bool save_all() {
         if (cfg_.data_dir.empty()) return false;
         bool all_ok = true;
@@ -284,8 +304,15 @@ public:
         return keep;
     }
 
-    // Full stateful RESP2/RESP3 executor (supports MULTI/EXEC, Pub/Sub, CLIENT TRACKING)
+    // Vector overload forwarding to zero-allocation span executor
     bool execute_resp(const std::vector<std::string_view>& args,
+                      ClientSessionState& sess,
+                      std::string& out) {
+        return execute_resp(std::span<const std::string_view>(args.data(), args.size()), sess, out);
+    }
+
+    // Full stateful RESP2/RESP3 executor (zero-allocation span hot path!)
+    bool execute_resp(std::span<const std::string_view> args,
                       ClientSessionState& sess,
                       std::string& out) {
         if (args.empty()) {
@@ -330,11 +357,16 @@ public:
             auto queue = std::move(sess.tx_queue);
             sess.tx_queue.clear();
             RespWriter::append_array_hdr(out, queue.size());
+            std::vector<std::string_view> sv_args;
             for (const auto& qargs : queue) {
-                std::vector<std::string_view> sv_args;
+                sv_args.clear();
                 sv_args.reserve(qargs.size());
                 for (const auto& s : qargs) sv_args.emplace_back(s);
-                execute_single(sv_args, sess, out);
+                if (!sv_args.empty()) {
+                    char qbuf[32];
+                    std::string_view qcmd = to_upper_cmd(sv_args[0], qbuf, sizeof(qbuf));
+                    execute_single(std::span<const std::string_view>(sv_args.data(), sv_args.size()), qcmd, sess, out);
+                }
             }
             return true;
         }
@@ -352,7 +384,7 @@ public:
             return true;
         }
 
-        return execute_single(args, sess, out);
+        return execute_single(args, cmd, sess, out);
     }
 
 private:
@@ -390,15 +422,97 @@ private:
                cmd == "FLUSHDB" || cmd == "FLUSHALL";
     }
 
-    static bool is_admin_cmd(std::string_view cmd) noexcept {
-        return cmd == "ACL" || cmd == "SAVE" || cmd == "BGSAVE" ||
-               cmd == "FLUSHDB" || cmd == "FLUSHALL" || cmd == "REPLSYNC";
+    // Circular replication backlog for PSYNC partial delta resync (Valkey 9 style)
+    std::string repl_id_;
+    std::vector<char> repl_backlog_;
+    uint64_t repl_offset_ = 0;            // protected by broker_mtx_
+    uint64_t repl_backlog_len_ = 0;       // valid bytes currently in circular buffer
+    std::atomic<uint64_t> repl_offset_atomic_{0};
+    alignas(64) std::atomic<uint32_t> p2p_tracker_count_{0};
+    alignas(64) std::atomic<uint32_t> mutation_tracker_count_{0};
+    alignas(64) std::atomic<uint32_t> replica_count_{0};
+    alignas(64) std::atomic<bool> repl_backlog_active_{false};
+
+    void init_repl_id() {
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::random_device rd;
+        uint64_t s0 = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd()) ^ now_ns();
+        uint64_t s1 = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd()) ^ reinterpret_cast<uintptr_t>(this);
+        repl_id_.clear();
+        repl_id_.reserve(40);
+        for (int i = 0; i < 40; ++i) {
+            s0 ^= s0 << 13; s0 ^= s0 >> 7; s0 ^= s0 << 17;
+            uint64_t v = s0 ^ (s1 + static_cast<uint64_t>(i) * 0x9e3779b97f4a7c15ULL);
+            repl_id_.push_back(kHex[v & 0xFU]);
+        }
     }
 
-    void broadcast_to_replicas(const std::vector<std::string_view>& args) {
+    void sync_broker_atomics_locked() noexcept {
+        p2p_tracker_count_.store(static_cast<uint32_t>(p2p_clients_.size()), std::memory_order_release);
+        mutation_tracker_count_.store(
+            static_cast<uint32_t>(bcast_clients_.size() + key_trackers_.size()),
+            std::memory_order_release);
+        replica_count_.store(static_cast<uint32_t>(replica_clients_.size()), std::memory_order_release);
+    }
+
+    void append_repl_backlog_locked(std::string_view wire) {
+        if (cfg_.repl_backlog_bytes == 0) return;
+        if (repl_backlog_.empty()) {
+            repl_backlog_.resize(cfg_.repl_backlog_bytes);
+            repl_backlog_active_.store(true, std::memory_order_release);
+        }
+        const size_t cap = repl_backlog_.size();
+        for (size_t i = 0; i < wire.size(); ) {
+            size_t pos = static_cast<size_t>((repl_offset_ + i) % cap);
+            size_t chunk = std::min(wire.size() - i, cap - pos);
+            std::memcpy(repl_backlog_.data() + pos, wire.data() + i, chunk);
+            i += chunk;
+        }
+        repl_offset_ += wire.size();
+        repl_backlog_len_ = std::min<uint64_t>(repl_backlog_len_ + wire.size(), static_cast<uint64_t>(cap));
+        repl_offset_atomic_.store(repl_offset_, std::memory_order_release);
+    }
+
+    bool read_repl_backlog_locked(uint64_t from_offset, std::string& out) const {
+        if (repl_backlog_.empty()) return false;
+        uint64_t min_offset = repl_offset_ - repl_backlog_len_;
+        if (from_offset < min_offset || from_offset > repl_offset_) return false;
+        uint64_t delta = repl_offset_ - from_offset;
+        if (delta == 0) return true;
+        const size_t cap = repl_backlog_.size();
+        out.reserve(out.size() + static_cast<size_t>(delta));
+        uint64_t cur = from_offset;
+        while (cur < repl_offset_) {
+            size_t pos = static_cast<size_t>(cur % cap);
+            size_t chunk = static_cast<size_t>(std::min<uint64_t>(repl_offset_ - cur, cap - pos));
+            out.append(repl_backlog_.data() + pos, chunk);
+            cur += chunk;
+        }
+        return true;
+    }
+
+    static bool is_admin_cmd(std::string_view cmd) noexcept {
+        return cmd == "ACL" || cmd == "SAVE" || cmd == "BGSAVE" ||
+               cmd == "FLUSHDB" || cmd == "FLUSHALL" ||
+               cmd == "REPLSYNC" || cmd == "PSYNC";
+    }
+
+    void broadcast_to_replicas(std::span<const std::string_view> args) {
+        if (replica_count_.load(std::memory_order_acquire) == 0 &&
+            !repl_backlog_active_.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::string wire;
+        wire.reserve(64);
+        RespWriter::append_array_hdr(wire, args.size());
+        for (auto a : args) RespWriter::append_bulk(wire, a);
+
         std::vector<std::shared_ptr<ClientMailbox>> targets;
         {
             std::lock_guard<std::mutex> lk(broker_mtx_);
+            if (repl_backlog_active_.load(std::memory_order_relaxed) || !replica_clients_.empty()) {
+                append_repl_backlog_locked(wire);
+            }
             if (replica_clients_.empty()) return;
             targets.reserve(replica_clients_.size());
             for (uint64_t rcid : replica_clients_) {
@@ -406,11 +520,6 @@ private:
                 if (it != clients_.end()) targets.push_back(it->second);
             }
         }
-        if (targets.empty()) return;
-        std::string wire;
-        wire.reserve(64);
-        RespWriter::append_array_hdr(wire, args.size());
-        for (auto a : args) RespWriter::append_bulk(wire, a);
         for (const auto& mb : targets) mb->enqueue_push(wire);
     }
 
@@ -498,15 +607,17 @@ private:
     }
 
     void track_key_read(std::string_view key, uint64_t cid) {
-        if (cid == 0) return;
+        if (cid == 0 || p2p_tracker_count_.load(std::memory_order_acquire) == 0) return;
         std::lock_guard<std::mutex> lk(broker_mtx_);
         if (p2p_clients_.find(cid) == p2p_clients_.end()) return;
         std::string ks(key);
         key_trackers_[ks].insert(cid);
         client_tracked_keys_[cid].insert(std::move(ks));
+        sync_broker_atomics_locked();
     }
 
     void notify_key_mutation(std::string_view key, uint64_t writer_cid) {
+        if (mutation_tracker_count_.load(std::memory_order_acquire) == 0) return;
         std::vector<std::shared_ptr<ClientMailbox>> targets;
         {
             std::lock_guard<std::mutex> lk(broker_mtx_);
@@ -534,6 +645,7 @@ private:
                     if (cid != writer_cid) target_ids.insert(cid);
                 }
                 key_trackers_.erase(kit);
+                sync_broker_atomics_locked();
             }
             for (uint64_t cid : target_ids) {
                 auto cit = clients_.find(cid);
@@ -553,11 +665,10 @@ private:
         }
     }
 
-    bool execute_single(const std::vector<std::string_view>& args,
+    bool execute_single(std::span<const std::string_view> args,
+                        std::string_view cmd,
                         ClientSessionState& sess,
                         std::string& out) {
-        char cmd_buf[32];
-        std::string_view cmd = to_upper_cmd(args[0], cmd_buf, sizeof(cmd_buf));
         uint64_t cid = sess.mailbox ? sess.mailbox->client_id : 0;
 
         if (cmd == "QUIT") {
@@ -624,7 +735,7 @@ private:
             if (sess.resp3) RespWriter::append_map_hdr(out, 5);
             else            RespWriter::append_array_hdr(out, 10);
             RespWriter::append_bulk(out, "server");  RespWriter::append_bulk(out, "0xNB-KV");
-            RespWriter::append_bulk(out, "version"); RespWriter::append_bulk(out, "2.0.0");
+            RespWriter::append_bulk(out, "version"); RespWriter::append_bulk(out, "3.0.0");
             RespWriter::append_bulk(out, "proto");   RespWriter::append_int(out, proto);
             RespWriter::append_bulk(out, "mode");    RespWriter::append_bulk(out, cfg_.is_replica ? "replica" : "standalone");
             RespWriter::append_bulk(out, "shards");  RespWriter::append_int(out, cfg_.num_shards);
@@ -665,9 +776,13 @@ private:
             }
         }
         // Stream live write mutations to connected replicas after execution
+        const bool repl_needed = !cfg_.is_replica &&
+                                 (replica_count_.load(std::memory_order_acquire) > 0 ||
+                                  repl_backlog_active_.load(std::memory_order_acquire)) &&
+                                 is_write_cmd(cmd);
         struct ReplGuard {
             Engine* eng;
-            const std::vector<std::string_view>& a;
+            std::span<const std::string_view> a;
             bool active;
             size_t out_before;
             const std::string& out_ref;
@@ -676,7 +791,7 @@ private:
                     eng->broadcast_to_replicas(a);
                 }
             }
-        } repl_guard{this, args, !cfg_.is_replica && is_write_cmd(cmd), out.size(), out};
+        } repl_guard{this, args, repl_needed, out.size(), out};
 
         if (cmd == "PING") {
             if (args.size() == 1) RespWriter::append_pong(out);
@@ -710,6 +825,7 @@ private:
                     if (mode == "OFF") {
                         bcast_clients_.erase(cid);
                         p2p_clients_.erase(cid);
+                        sync_broker_atomics_locked();
                         RespWriter::append_ok(out);
                         return true;
                     } else if (mode == "ON") {
@@ -731,6 +847,7 @@ private:
                             p2p_clients_.insert(cid);
                             bcast_clients_.erase(cid);
                         }
+                        sync_broker_atomics_locked();
                         RespWriter::append_ok(out);
                         return true;
                     }
@@ -836,19 +953,14 @@ private:
         // ---- STRING COMMANDS ----
         if (cmd == "GET") {
             if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments for 'get' command"); return true; }
-            std::optional<std::string> val;
             bool wt = false;
             {
                 uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
                 OptLock lk(shards_[sid]->mtx, !(cfg_.single_threaded && cfg_.num_shards == 1));
-                shards_[sid]->shard.get_string(args[1], val, wt);
+                shards_[sid]->shard.get_string_into_resp(args[1], sess.resp3, out, wt);
             }
             if (wt) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
-            else {
-                track_key_read(args[1], cid);
-                if (!val) RespWriter::append_null_bulk(out, sess.resp3);
-                else RespWriter::append_bulk(out, *val);
-            }
+            else track_key_read(args[1], cid);
             return true;
         }
 
@@ -1696,17 +1808,38 @@ private:
             }
             return true;
         }
-        if (cmd == "REPLSYNC") {
+        if (cmd == "REPLSYNC" || cmd == "PSYNC") {
             if (!sess.mailbox) {
-                RespWriter::append_error(out, "ERR REPLSYNC requires server connection");
+                RespWriter::append_error(out, "ERR REPLSYNC/PSYNC requires server connection");
                 return true;
             }
+            std::string_view req_id = (args.size() >= 3) ? args[1] : std::string_view{};
+            uint64_t req_off = 0;
+            bool has_off = (args.size() >= 3) && parse_u64(args[2], req_off);
+
+            bool partial_ok = false;
+            std::string delta_bytes;
+            uint64_t cur_off = 0;
             {
                 std::lock_guard<std::mutex> lk(broker_mtx_);
+                if (repl_backlog_.empty() && cfg_.repl_backlog_bytes > 0) {
+                    repl_backlog_.resize(cfg_.repl_backlog_bytes);
+                    repl_backlog_active_.store(true, std::memory_order_release);
+                }
                 replica_clients_.insert(cid);
+                sync_broker_atomics_locked();
+                cur_off = repl_offset_;
+                if (has_off && req_id == repl_id_) {
+                    partial_ok = read_repl_backlog_locked(req_off, delta_bytes);
+                }
             }
-            RespWriter::append_simple(out, "FULLRESYNC");
-            dump_full_sync_resp(out);
+            if (partial_ok) {
+                RespWriter::append_simple(out, "CONTINUE " + repl_id_ + " " + std::to_string(cur_off));
+                out.append(delta_bytes);
+            } else {
+                RespWriter::append_simple(out, "FULLRESYNC " + repl_id_ + " " + std::to_string(cur_off));
+                dump_full_sync_resp(out);
+            }
             return true;
         }
 

@@ -321,7 +321,35 @@ def test_v2_replication_and_enterprise():
             rrole = read_resp(rs)
             assert rrole[0] == "array" and rrole[1][0] == ("bulk", b"slave"), rrole
 
-        print("[PASS] v2.0.0 Live Primary-Replica Streaming Replication + Streams + Geo + READONLY")
+        # v3.0.0: Verify HELLO 3 reports 3.0.0 and PSYNC +CONTINUE partial delta resync works live!
+        with socket.create_connection(("127.0.0.1", p_port), timeout=3.0) as ps:
+            ps.sendall(resp_cmd("AUTH", "default", pw))
+            assert read_resp(ps) == ("simple", "OK")
+            ps.sendall(resp_cmd("HELLO", "3"))
+            h_raw = ps.recv(4096)
+            assert b"3.0.0" in h_raw, f"Expected 3.0.0 in HELLO: {h_raw}"
+
+        # Raw PSYNC partial delta resync test on primary
+        with socket.create_connection(("127.0.0.1", p_port), timeout=3.0) as ps1:
+            ps1.sendall(resp_cmd("AUTH", "default", pw) + resp_cmd("REPLSYNC"))
+            init_blob = ps1.recv(65536)
+            assert b"+FULLRESYNC " in init_blob, f"Expected +FULLRESYNC: {init_blob}"
+            hdr_line = [l for l in init_blob.split(b"\r\n") if l.startswith(b"+FULLRESYNC ")][0].decode()
+            _, rid, roff = hdr_line.split(" ")
+
+        # Write a new key while disconnected, then reconnect with PSYNC <rid> <roff>
+        with socket.create_connection(("127.0.0.1", p_port), timeout=3.0) as pw_s:
+            pw_s.sendall(resp_cmd("AUTH", "default", pw))
+            assert read_resp(pw_s) == ("simple", "OK")
+            pw_s.sendall(resp_cmd("SET", "psync_delta_k", "delta_ok_v3"))
+            assert read_resp(pw_s) == ("simple", "OK")
+
+        with socket.create_connection(("127.0.0.1", p_port), timeout=3.0) as ps2:
+            ps2.sendall(resp_cmd("AUTH", "default", pw) + resp_cmd("PSYNC", rid, roff))
+            cont_blob = ps2.recv(65536)
+            assert b"+CONTINUE " in cont_blob and b"psync_delta_k" in cont_blob, f"PSYNC CONTINUE failed: {cont_blob}"
+
+        print("[PASS] v3.0.0 Live Primary-Replica + PSYNC Delta Resync + Streams + Geo + READONLY")
     finally:
         for p in (replica, primary):
             if p:

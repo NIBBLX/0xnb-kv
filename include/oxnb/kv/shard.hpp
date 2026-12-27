@@ -286,6 +286,36 @@ public:
         return true;
     }
 
+    // Zero-copy GET: writes RESP2/RESP3 bulk string directly from slab into `resp_out`.
+    bool get_string_into_resp(std::string_view key, bool resp3, std::string& resp_out, bool& wrong_type) {
+        ++stats_.ops_get;
+        wrong_type = false;
+        int64_t idx = find_live(key);
+        if (idx < 0) {
+            ++stats_.misses;
+            if (resp3) resp_out.append("_\r\n");
+            else       resp_out.append("$-1\r\n");
+            return true;
+        }
+        SlotEntry& s = table_.slot(static_cast<size_t>(idx));
+        if (s.type != ValueType::String) {
+            wrong_type = true;
+            return false;
+        }
+        touch_slot(s);
+        ++stats_.hits;
+        std::string_view sv = string_val_sv(s);
+        resp_out.push_back('$');
+        char buf[32];
+        auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), sv.size());
+        (void)ec;
+        resp_out.append(buf, static_cast<size_t>(p - buf));
+        resp_out.append("\r\n");
+        resp_out.append(sv);
+        resp_out.append("\r\n");
+        return true;
+    }
+
     SetResult set_string(std::string_view key, std::string_view val, const SetOptions& opts = {}) {
         ++stats_.ops_set;
         SetResult res;

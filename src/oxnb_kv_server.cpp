@@ -13,7 +13,10 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <string>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/epoll.h>
+#include <sys/uio.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -86,10 +89,12 @@ int create_unix_listener(const std::string& path) {
 struct ClientConn {
     int fd = -1;
     std::string in_buf;
+    size_t in_off = 0;
     std::string out_buf;
     size_t out_off = 0;
     uint64_t last_active_ms = 0;
     ClientSessionState sess;
+    bool epoll_out_armed = false;
     bool close_after_write = false;
 };
 
@@ -97,6 +102,8 @@ static constexpr size_t kMaxClientInBuf = 64ULL * 1024ULL * 1024ULL;
 static constexpr size_t kMaxClientOutBuf = 64ULL * 1024ULL * 1024ULL;
 
 void worker_loop(uint32_t worker_id,
+                 uint32_t num_workers,
+                 bool pin_cores,
                  const std::string& host,
                  uint16_t port,
                  const std::string& unix_path,
@@ -104,6 +111,19 @@ void worker_loop(uint32_t worker_id,
                  uint64_t idle_timeout_ms,
                  Engine* engine,
                  std::atomic<int>* startup_err) {
+#ifdef __linux__
+    if (pin_cores) {
+        unsigned ncpu = std::thread::hardware_concurrency();
+        if (ncpu > 0) {
+            cpu_set_t cpuset;
+            CPU_ZERO(&cpuset);
+            CPU_SET(worker_id % ncpu, &cpuset);
+            (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &cpuset);
+        }
+    }
+#else
+    (void)pin_cores;
+#endif
     int lfd = create_reuseport_listener(host, port);
     if (lfd < 0) {
         startup_err->store(errno, std::memory_order_relaxed);
@@ -146,8 +166,11 @@ void worker_loop(uint32_t worker_id,
 
     std::unordered_map<int, ClientConn> conns;
     std::vector<epoll_event> events(256);
-    std::vector<std::string_view> args;
-    char recv_tmp[65536];
+    struct CmdSpan { uint32_t off; uint32_t len; };
+    std::vector<std::string_view> flat_args;
+    flat_args.reserve(1024);
+    std::vector<CmdSpan> cmd_spans;
+    cmd_spans.reserve(128);
     uint64_t last_expire_ms = now_ms();
 
     auto close_conn = [&](int cfd) {
@@ -162,17 +185,24 @@ void worker_loop(uint32_t worker_id,
     };
 
     auto update_epoll = [&](ClientConn& c) {
+        bool want_out = (c.out_off < c.out_buf.size());
+        if (want_out == c.epoll_out_armed) return; // Zero redundant epoll_ctl syscalls!
+        c.epoll_out_armed = want_out;
         epoll_event cev{};
-        cev.events = EPOLLIN | EPOLLRDHUP;
-        if (c.out_off < c.out_buf.size()) cev.events |= EPOLLOUT;
+        cev.events = EPOLLIN | EPOLLRDHUP | (want_out ? EPOLLOUT : 0U);
         cev.data.fd = c.fd;
         ::epoll_ctl(epfd, EPOLL_CTL_MOD, c.fd, &cev);
     };
 
     auto flush_out = [&](ClientConn& c) -> bool {
         while (c.out_off < c.out_buf.size()) {
-            ssize_t w = ::send(c.fd, c.out_buf.data() + c.out_off,
-                               c.out_buf.size() - c.out_off, MSG_NOSIGNAL);
+            iovec iov{};
+            iov.iov_base = const_cast<char*>(c.out_buf.data() + c.out_off);
+            iov.iov_len  = c.out_buf.size() - c.out_off;
+            msghdr msg{};
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            ssize_t w = ::sendmsg(c.fd, &msg, MSG_NOSIGNAL);
             if (w > 0) {
                 c.out_off += static_cast<size_t>(w);
             } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -211,6 +241,8 @@ void worker_loop(uint32_t worker_id,
             }
             ClientConn cc;
             cc.fd = cfd;
+            cc.in_buf.reserve(65536);
+            cc.out_buf.reserve(65536);
             cc.last_active_ms = now_ms();
             cc.sess.authed = !engine->auth_required();
             cc.sess.mailbox = engine->register_client(wfd);
@@ -275,19 +307,25 @@ void worker_loop(uint32_t worker_id,
             if (evf & EPOLLIN) {
                 bool closed = false;
                 while (true) {
-                    ssize_t r = ::recv(fd, recv_tmp, sizeof(recv_tmp), 0);
+                    const size_t live_bytes = c.in_buf.size() - c.in_off;
+                    if (live_bytes >= kMaxClientInBuf) {
+                        RespWriter::append_error(c.out_buf, "ERR max request buffer exceeded");
+                        c.close_after_write = true;
+                        break;
+                    }
+                    const size_t cur_sz = c.in_buf.size();
+                    const size_t max_read = std::min<size_t>(65536ULL, kMaxClientInBuf - live_bytes);
+                    c.in_buf.resize(cur_sz + max_read);
+                    ssize_t r = ::recv(fd, c.in_buf.data() + cur_sz, max_read, 0);
                     if (r > 0) {
+                        c.in_buf.resize(cur_sz + static_cast<size_t>(r));
                         c.last_active_ms = now_ms();
-                        if (c.in_buf.size() + static_cast<size_t>(r) > kMaxClientInBuf) {
-                            RespWriter::append_error(c.out_buf, "ERR max request buffer exceeded");
-                            c.close_after_write = true;
-                            break;
-                        }
-                        c.in_buf.append(recv_tmp, static_cast<size_t>(r));
                     } else if (r == 0) {
+                        c.in_buf.resize(cur_sz);
                         closed = true;
                         break;
                     } else {
+                        c.in_buf.resize(cur_sz);
                         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                         if (errno == EINTR) continue;
                         closed = true;
@@ -295,41 +333,52 @@ void worker_loop(uint32_t worker_id,
                     }
                 }
 
-                size_t offset = 0;
-                std::vector<std::vector<std::string_view>> batch;
-                batch.reserve(64);
-                while (!c.close_after_write && offset < c.in_buf.size()) {
-                    batch.clear();
-                    while (batch.size() < 64 && offset < c.in_buf.size()) {
+                const size_t start_off = c.in_off;
+                while (!c.close_after_write && c.in_off < c.in_buf.size()) {
+                    flat_args.clear();
+                    cmd_spans.clear();
+                    while (cmd_spans.size() < 128 && c.in_off < c.in_buf.size()) {
+                        size_t arg_cnt = 0;
                         size_t consumed = 0;
-                        auto st = RespParser::parse_one(c.in_buf.data() + offset,
-                                                        c.in_buf.size() - offset,
-                                                        args, consumed);
+                        uint32_t arg_off = static_cast<uint32_t>(flat_args.size());
+                        auto st = RespParser::parse_one_append(c.in_buf.data() + c.in_off,
+                                                               c.in_buf.size() - c.in_off,
+                                                               flat_args, arg_cnt, consumed);
                         if (st == RespParseStatus::Incomplete) break;
                         if (st == RespParseStatus::Error) {
                             RespWriter::append_error(c.out_buf, "ERR Protocol error: malformed RESP request");
                             c.close_after_write = true;
                             break;
                         }
-                        offset += consumed;
-                        if (!args.empty()) batch.push_back(args);
-                    }
-                    if (batch.empty()) break;
-                    for (size_t bi = 0; bi < batch.size(); ++bi) {
-                        if (bi + 4 < batch.size() && batch[bi + 4].size() >= 2) {
-                            engine->prefetch_key(batch[bi + 4][1]);
+                        c.in_off += consumed;
+                        if (arg_cnt > 0) {
+                            cmd_spans.push_back(CmdSpan{arg_off, static_cast<uint32_t>(arg_cnt)});
                         }
-                        bool keep = engine->execute_resp(batch[bi], c.sess, c.out_buf);
+                    }
+                    if (cmd_spans.empty()) break;
+                    for (size_t bi = 0; bi < cmd_spans.size(); ++bi) {
+                        if (bi + 4 < cmd_spans.size() && cmd_spans[bi + 4].len >= 2) {
+                            engine->prefetch_key(flat_args[cmd_spans[bi + 4].off + 1]);
+                        }
+                        auto sp = std::span<const std::string_view>(
+                            flat_args.data() + cmd_spans[bi].off, cmd_spans[bi].len);
+                        bool keep = engine->execute_resp(sp, c.sess, c.out_buf);
                         if (!keep) {
                             c.close_after_write = true;
                             break;
                         }
                     }
-                    if (batch.size() < 64) break;
+                    if (cmd_spans.size() < 128) break;
                 }
-                if (offset > 0) {
+                if (c.in_off > start_off) {
                     engine->flush_wal_batch();
-                    c.in_buf.erase(0, offset);
+                }
+                if (c.in_off == c.in_buf.size()) {
+                    c.in_buf.clear();
+                    c.in_off = 0;
+                } else if (c.in_off >= 65536ULL) {
+                    c.in_buf.erase(0, c.in_off);
+                    c.in_off = 0;
                 }
 
                 c.sess.mailbox->drain_into(c.out_buf);
@@ -350,7 +399,7 @@ void worker_loop(uint32_t worker_id,
 
         uint64_t tnow = now_ms();
         if (tnow - last_expire_ms >= 100) {
-            engine->active_expire_tick(worker_id, 20);
+            engine->active_expire_tick_worker(worker_id, num_workers, 20);
             if (idle_timeout_ms > 0) {
                 std::vector<int> idle_fds;
                 for (const auto& [cfd, cc] : conns) {
@@ -382,6 +431,8 @@ void replica_sync_loop(const std::string& master_host,
                        uint16_t master_port,
                        const std::string& master_auth,
                        Engine* engine) {
+    std::string last_repl_id;
+    uint64_t last_repl_offset = 0;
     while (g_running.load(std::memory_order_relaxed)) {
         int fd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); continue; }
@@ -414,8 +465,15 @@ void replica_sync_loop(const std::string& master_host,
             RespWriter::append_bulk(init_req, "default");
             RespWriter::append_bulk(init_req, master_auth);
         }
-        RespWriter::append_array_hdr(init_req, 1);
-        RespWriter::append_bulk(init_req, "REPLSYNC");
+        if (!last_repl_id.empty()) {
+            RespWriter::append_array_hdr(init_req, 3);
+            RespWriter::append_bulk(init_req, "PSYNC");
+            RespWriter::append_bulk(init_req, last_repl_id);
+            RespWriter::append_bulk(init_req, std::to_string(last_repl_offset));
+        } else {
+            RespWriter::append_array_hdr(init_req, 1);
+            RespWriter::append_bulk(init_req, "REPLSYNC");
+        }
         if (!send_all(init_req)) { ::close(fd); continue; }
 
         std::string buf;
@@ -436,6 +494,20 @@ void replica_sync_loop(const std::string& master_host,
                     if (buf[off] == '+' || buf[off] == '-') {
                         size_t eol = buf.find("\r\n", off);
                         if (eol == std::string::npos) break;
+                        std::string_view line(buf.data() + off + 1, eol - (off + 1));
+                        if (line.starts_with("FULLRESYNC ") || line.starts_with("CONTINUE ")) {
+                            size_t sp1 = line.find(' ');
+                            size_t sp2 = (sp1 != std::string_view::npos) ? line.find(' ', sp1 + 1) : std::string_view::npos;
+                            if (sp1 != std::string_view::npos && sp2 != std::string_view::npos) {
+                                last_repl_id = std::string(line.substr(sp1 + 1, sp2 - sp1 - 1));
+                                uint64_t parsed_off = 0;
+                                auto off_sv = line.substr(sp2 + 1);
+                                auto [pp, ec] = std::from_chars(off_sv.data(), off_sv.data() + off_sv.size(), parsed_off);
+                                if (ec == std::errc{} && pp == off_sv.data() + off_sv.size()) {
+                                    last_repl_offset = parsed_off;
+                                }
+                            }
+                        }
                         off = eol + 2;
                         continue;
                     }
@@ -445,6 +517,7 @@ void replica_sync_loop(const std::string& master_host,
                     if (st == RespParseStatus::Error) { off = buf.size(); break; }
                     off += consumed;
                     if (!rargs.empty()) {
+                        last_repl_offset += consumed;
                         discard_out.clear();
                         engine->execute_resp(rargs, rsess, discard_out);
                     }
@@ -494,7 +567,7 @@ bool parse_mem_arg(const std::string& s, size_t& out) {
 }
 
 void print_usage() {
-    std::cout << "0xNB-KV v2.0.0 — Pure C++20 Thread-per-Core RESP2/RESP3 KV Engine\n"
+    std::cout << "0xNB-KV v3.0.0 — Pure C++20 Thread-per-Core RESP2/RESP3 KV Engine\n"
               << "Usage: oxnb_kv_server [options]\n"
               << "  --host <ip>          Bind IP (default: 127.0.0.1)\n"
               << "  --port <port>        TCP port (default: 6379)\n"
@@ -510,6 +583,8 @@ void print_usage() {
               << "  --wal-fsync          Group-commit fsync() WAL per batch (strict durability)\n"
               << "  --replicaof <ip> <p> Run as live read-only replica of primary server\n"
               << "  --masterauth <pw>    Password to authenticate to primary server\n"
+              << "  --shards <n>         Explicit shard count (default: 1 for 1T, threads*8 for multi-core)\n"
+              << "  --no-pin-cores       Disable Linux CPU core affinity pinning\n"
               << "  --quiet              Suppress startup banner\n";
 }
 
@@ -524,6 +599,8 @@ int main(int argc, char** argv) {
     uint16_t port = 6379;
     std::string unix_path;
     uint32_t threads = std::max(1U, std::thread::hardware_concurrency());
+    uint32_t explicit_shards = 0;
+    bool pin_cores = true;
     size_t max_clients = 10000;
     uint64_t idle_timeout_sec = 300;
     bool quiet = false;
@@ -538,6 +615,12 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
         else if (a == "--quiet") { quiet = true; }
+        else if (a == "--no-pin-cores") { pin_cores = false; }
+        else if (a == "--shards" && i + 1 < argc) {
+            if (!parse_strict_uint<uint32_t>(argv[++i], explicit_shards, 1, 1024)) {
+                std::cerr << "Invalid --shards (expected 1..1024)\n"; return 1;
+            }
+        }
         else if (a == "--wal") { cfg.enable_wal = true; }
         else if (a == "--wal-fsync") { cfg.enable_wal = true; cfg.wal_fsync = true; cfg.wal_group_commit = true; }
         else if (a == "--masterauth" && i + 1 < argc) { master_auth = argv[++i]; }
@@ -594,15 +677,22 @@ int main(int argc, char** argv) {
     if (!cfg.data_dir.empty()) {
         ::mkdir(cfg.data_dir.c_str(), 0755);
     }
-    cfg.num_shards = threads;
-    cfg.single_threaded = (threads == 1 && !cfg.is_replica);
+    if (explicit_shards > 0) {
+        cfg.num_shards = explicit_shards;
+    } else if (threads == 1) {
+        cfg.num_shards = 1;
+    } else {
+        cfg.num_shards = std::min<uint32_t>(threads * 8U, 256U);
+    }
+    cfg.single_threaded = (threads == 1 && cfg.num_shards == 1 && !cfg.is_replica);
 
     Engine engine(cfg);
 
     if (!quiet) {
-        std::cout << "[0xNB-KV v2.0.0] Listening on " << host << ":" << port
+        std::cout << "[0xNB-KV v3.0.0] Listening on " << host << ":" << port
                   << (unix_path.empty() ? "" : (" + unix:" + unix_path))
-                  << " | shards=" << threads
+                  << " | threads=" << threads
+                  << " | shards=" << cfg.num_shards
                   << " | simd=" << (OXNB_KV_HAS_AVX2 ? "AVX2" : "Scalar")
                   << " | auth=" << (engine.auth_required() ? "ON" : "OFF")
                   << " | wal_fsync=" << (cfg.wal_fsync ? "ON" : "OFF")
@@ -614,7 +704,7 @@ int main(int argc, char** argv) {
     workers.reserve(threads);
     uint64_t idle_timeout_ms = idle_timeout_sec * 1000ULL;
     for (uint32_t t = 0; t < threads; ++t) {
-        workers.emplace_back(worker_loop, t, host, port, unix_path, max_clients, idle_timeout_ms, &engine, &startup_err);
+        workers.emplace_back(worker_loop, t, threads, pin_cores, host, port, unix_path, max_clients, idle_timeout_ms, &engine, &startup_err);
     }
     std::thread repl_thread;
     if (cfg.is_replica) {
