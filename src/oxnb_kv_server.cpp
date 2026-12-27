@@ -296,27 +296,41 @@ void worker_loop(uint32_t worker_id,
                 }
 
                 size_t offset = 0;
+                std::vector<std::vector<std::string_view>> batch;
+                batch.reserve(64);
                 while (!c.close_after_write && offset < c.in_buf.size()) {
-                    size_t consumed = 0;
-                    auto st = RespParser::parse_one(c.in_buf.data() + offset,
-                                                    c.in_buf.size() - offset,
-                                                    args, consumed);
-                    if (st == RespParseStatus::Incomplete) break;
-                    if (st == RespParseStatus::Error) {
-                        RespWriter::append_error(c.out_buf, "ERR Protocol error: malformed RESP request");
-                        c.close_after_write = true;
-                        break;
+                    batch.clear();
+                    while (batch.size() < 64 && offset < c.in_buf.size()) {
+                        size_t consumed = 0;
+                        auto st = RespParser::parse_one(c.in_buf.data() + offset,
+                                                        c.in_buf.size() - offset,
+                                                        args, consumed);
+                        if (st == RespParseStatus::Incomplete) break;
+                        if (st == RespParseStatus::Error) {
+                            RespWriter::append_error(c.out_buf, "ERR Protocol error: malformed RESP request");
+                            c.close_after_write = true;
+                            break;
+                        }
+                        offset += consumed;
+                        if (!args.empty()) batch.push_back(args);
                     }
-                    offset += consumed;
-                    if (!args.empty()) {
-                        bool keep = engine->execute_resp(args, c.sess, c.out_buf);
+                    if (batch.empty()) break;
+                    for (size_t bi = 0; bi < batch.size(); ++bi) {
+                        if (bi + 4 < batch.size() && batch[bi + 4].size() >= 2) {
+                            engine->prefetch_key(batch[bi + 4][1]);
+                        }
+                        bool keep = engine->execute_resp(batch[bi], c.sess, c.out_buf);
                         if (!keep) {
                             c.close_after_write = true;
                             break;
                         }
                     }
+                    if (batch.size() < 64) break;
                 }
-                if (offset > 0) c.in_buf.erase(0, offset);
+                if (offset > 0) {
+                    engine->flush_wal_batch();
+                    c.in_buf.erase(0, offset);
+                }
 
                 c.sess.mailbox->drain_into(c.out_buf);
                 if (c.out_buf.size() - c.out_off > kMaxClientOutBuf || !flush_out(c) || closed) {
@@ -364,6 +378,92 @@ void worker_loop(uint32_t worker_id,
     ::close(lfd);
 }
 
+void replica_sync_loop(const std::string& master_host,
+                       uint16_t master_port,
+                       const std::string& master_auth,
+                       Engine* engine) {
+    while (g_running.load(std::memory_order_relaxed)) {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); continue; }
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(master_port);
+        if (::inet_pton(AF_INET, master_host.c_str(), &addr.sin_addr) != 1 ||
+            ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            continue;
+        }
+        timeval tv{}; tv.tv_sec = 0; tv.tv_usec = 200000;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+        auto send_all = [&](const std::string& s) -> bool {
+            size_t off = 0;
+            while (off < s.size()) {
+                ssize_t w = ::send(fd, s.data() + off, s.size() - off, MSG_NOSIGNAL);
+                if (w <= 0) return false;
+                off += static_cast<size_t>(w);
+            }
+            return true;
+        };
+
+        std::string init_req;
+        if (!master_auth.empty()) {
+            RespWriter::append_array_hdr(init_req, 3);
+            RespWriter::append_bulk(init_req, "AUTH");
+            RespWriter::append_bulk(init_req, "default");
+            RespWriter::append_bulk(init_req, master_auth);
+        }
+        RespWriter::append_array_hdr(init_req, 1);
+        RespWriter::append_bulk(init_req, "REPLSYNC");
+        if (!send_all(init_req)) { ::close(fd); continue; }
+
+        std::string buf;
+        char tmp[65536];
+        ClientSessionState rsess;
+        rsess.authed = true;
+        rsess.is_repl_client = true;
+        rsess.acl_perms = kAclAll;
+        std::vector<std::string_view> rargs;
+        std::string discard_out;
+
+        while (g_running.load(std::memory_order_relaxed)) {
+            ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+            if (r > 0) {
+                buf.append(tmp, static_cast<size_t>(r));
+                size_t off = 0;
+                while (off < buf.size()) {
+                    if (buf[off] == '+' || buf[off] == '-') {
+                        size_t eol = buf.find("\r\n", off);
+                        if (eol == std::string::npos) break;
+                        off = eol + 2;
+                        continue;
+                    }
+                    size_t consumed = 0;
+                    auto st = RespParser::parse_one(buf.data() + off, buf.size() - off, rargs, consumed);
+                    if (st == RespParseStatus::Incomplete) break;
+                    if (st == RespParseStatus::Error) { off = buf.size(); break; }
+                    off += consumed;
+                    if (!rargs.empty()) {
+                        discard_out.clear();
+                        engine->execute_resp(rargs, rsess, discard_out);
+                    }
+                }
+                if (off > 0) {
+                    engine->flush_wal_batch();
+                    buf.erase(0, off);
+                }
+            } else if (r == 0) {
+                break;
+            } else {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+                break;
+            }
+        }
+        ::close(fd);
+    }
+}
+
 template <typename T>
 bool parse_strict_uint(std::string_view s, T& out, T min_v, T max_v) noexcept {
     if (s.empty()) return false;
@@ -394,7 +494,7 @@ bool parse_mem_arg(const std::string& s, size_t& out) {
 }
 
 void print_usage() {
-    std::cout << "0xNB-KV v1.0.1 — Pure C++20 Thread-per-Core RESP2/RESP3 KV Engine\n"
+    std::cout << "0xNB-KV v2.0.0 — Pure C++20 Thread-per-Core RESP2/RESP3 KV Engine\n"
               << "Usage: oxnb_kv_server [options]\n"
               << "  --host <ip>          Bind IP (default: 127.0.0.1)\n"
               << "  --port <port>        TCP port (default: 6379)\n"
@@ -407,7 +507,9 @@ void print_usage() {
               << "  --requirepass <pw>   Password for AUTH (or OXNB_KV_PASS env)\n"
               << "  --data-dir <dir>     Directory for fork-less snapshots & WAL\n"
               << "  --wal                Enable CRC32 Write-Ahead Log\n"
-              << "  --wal-fsync          fsync() WAL on every write (strict durability)\n"
+              << "  --wal-fsync          Group-commit fsync() WAL per batch (strict durability)\n"
+              << "  --replicaof <ip> <p> Run as live read-only replica of primary server\n"
+              << "  --masterauth <pw>    Password to authenticate to primary server\n"
               << "  --quiet              Suppress startup banner\n";
 }
 
@@ -425,6 +527,7 @@ int main(int argc, char** argv) {
     size_t max_clients = 10000;
     uint64_t idle_timeout_sec = 300;
     bool quiet = false;
+    std::string master_auth;
 
     EngineConfig cfg;
     if (const char* env_pw = std::getenv("OXNB_KV_PASS")) {
@@ -436,7 +539,15 @@ int main(int argc, char** argv) {
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
         else if (a == "--quiet") { quiet = true; }
         else if (a == "--wal") { cfg.enable_wal = true; }
-        else if (a == "--wal-fsync") { cfg.enable_wal = true; cfg.wal_fsync = true; }
+        else if (a == "--wal-fsync") { cfg.enable_wal = true; cfg.wal_fsync = true; cfg.wal_group_commit = true; }
+        else if (a == "--masterauth" && i + 1 < argc) { master_auth = argv[++i]; }
+        else if (a == "--replicaof" && i + 2 < argc) {
+            cfg.is_replica = true;
+            cfg.replica_host = argv[++i];
+            if (!parse_strict_uint<uint16_t>(argv[++i], cfg.replica_port, 1, 65535)) {
+                std::cerr << "Invalid --replicaof port (expected 1..65535)\n"; return 1;
+            }
+        }
         else if (a == "--host" && i + 1 < argc) { host = argv[++i]; }
         else if (a == "--port" && i + 1 < argc) {
             if (!parse_strict_uint<uint16_t>(argv[++i], port, 1, 65535)) {
@@ -484,11 +595,12 @@ int main(int argc, char** argv) {
         ::mkdir(cfg.data_dir.c_str(), 0755);
     }
     cfg.num_shards = threads;
+    cfg.single_threaded = (threads == 1 && !cfg.is_replica);
 
     Engine engine(cfg);
 
     if (!quiet) {
-        std::cout << "[0xNB-KV v1.0.1] Listening on " << host << ":" << port
+        std::cout << "[0xNB-KV v2.0.0] Listening on " << host << ":" << port
                   << (unix_path.empty() ? "" : (" + unix:" + unix_path))
                   << " | shards=" << threads
                   << " | simd=" << (OXNB_KV_HAS_AVX2 ? "AVX2" : "Scalar")
@@ -504,7 +616,12 @@ int main(int argc, char** argv) {
     for (uint32_t t = 0; t < threads; ++t) {
         workers.emplace_back(worker_loop, t, host, port, unix_path, max_clients, idle_timeout_ms, &engine, &startup_err);
     }
+    std::thread repl_thread;
+    if (cfg.is_replica) {
+        repl_thread = std::thread(replica_sync_loop, cfg.replica_host, cfg.replica_port, master_auth, &engine);
+    }
     for (auto& w : workers) w.join();
+    if (repl_thread.joinable()) repl_thread.join();
 
     if (startup_err.load() != 0) {
         std::cerr << "[0xNB-KV] Failed to bind/listen (errno=" << startup_err.load() << ")\n";

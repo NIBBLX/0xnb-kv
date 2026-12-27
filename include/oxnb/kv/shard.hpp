@@ -70,15 +70,43 @@ struct ZSetData {
     size_t payload_bytes = 0;
 };
 
+struct StreamId {
+    uint64_t ms = 0;
+    uint64_t seq = 0;
+    bool operator==(const StreamId& o) const noexcept { return ms == o.ms && seq == o.seq; }
+    bool operator<(const StreamId& o) const noexcept { return ms < o.ms || (ms == o.ms && seq < o.seq); }
+    bool operator<=(const StreamId& o) const noexcept { return !(o < *this); }
+    bool operator>(const StreamId& o) const noexcept { return o < *this; }
+    bool operator>=(const StreamId& o) const noexcept { return !(*this < o); }
+    std::string to_string() const { return std::to_string(ms) + "-" + std::to_string(seq); }
+};
+
+struct StreamEntry {
+    StreamId id;
+    std::vector<std::pair<std::string, std::string>> fields;
+    size_t approx_payload() const noexcept {
+        size_t b = 24;
+        for (const auto& [k, v] : fields) b += k.size() + v.size() + 32;
+        return b;
+    }
+};
+
+struct StreamData {
+    StreamId last_id{0, 0};
+    std::vector<StreamEntry> entries;
+    size_t payload_bytes = 0;
+};
+
 struct StructEntry {
     std::string key;
-    std::variant<HashData, ListData, SetData, ZSetData> data;
+    std::variant<HashData, ListData, SetData, ZSetData, StreamData> data;
     size_t approx_bytes() const noexcept {
         size_t base = sizeof(StructEntry) + key.size();
-        if (auto* h = std::get_if<HashData>(&data)) return base + h->payload_bytes + h->fields.size() * 32;
-        if (auto* l = std::get_if<ListData>(&data)) return base + l->payload_bytes + l->items.size() * 24;
-        if (auto* s = std::get_if<SetData>(&data))  return base + s->payload_bytes + s->members.size() * 24;
-        if (auto* z = std::get_if<ZSetData>(&data)) return base + z->payload_bytes + z->scores.size() * 64;
+        if (auto* h = std::get_if<HashData>(&data))   return base + h->payload_bytes + h->fields.size() * 32;
+        if (auto* l = std::get_if<ListData>(&data))   return base + l->payload_bytes + l->items.size() * 24;
+        if (auto* s = std::get_if<SetData>(&data))    return base + s->payload_bytes + s->members.size() * 24;
+        if (auto* z = std::get_if<ZSetData>(&data))   return base + z->payload_bytes + z->scores.size() * 64;
+        if (auto* st = std::get_if<StreamData>(&data)) return base + st->payload_bytes + st->entries.size() * 32;
         return base;
     }
 };
@@ -156,6 +184,16 @@ public:
     }
 
     void set_wal_fsync(bool enabled) noexcept { wal_fsync_ = enabled; }
+    void set_wal_group_commit(bool enabled) noexcept { wal_group_commit_ = enabled; }
+    void flush_wal_fsync() noexcept {
+        if (wal_fd_ >= 0 && wal_dirty_) {
+            ::fsync(wal_fd_);
+            wal_dirty_ = false;
+        }
+    }
+    void prefetch_key(std::string_view key) const noexcept {
+        table_.prefetch(hash_sv(key));
+    }
 
     void configure(size_t max_memory_bytes, EvictionPolicy policy) noexcept {
         max_memory_bytes_ = max_memory_bytes;
@@ -963,6 +1001,159 @@ public:
         return {cursor, keys};
     }
 
+    // ================= STREAM COMMANDS (XADD/XLEN/XRANGE/XREAD/XDEL) =================
+
+    static bool parse_stream_id(std::string_view s, StreamId& out, bool max_default_seq = false) noexcept {
+        if (s.empty()) return false;
+        size_t dash = s.find('-');
+        if (dash == std::string_view::npos) {
+            uint64_t ms = 0;
+            auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), ms);
+            if (ec != std::errc{} || p != s.data() + s.size()) return false;
+            out.ms = ms;
+            out.seq = max_default_seq ? UINT64_MAX : 0ULL;
+            return true;
+        }
+        uint64_t ms = 0, seq = 0;
+        auto [p1, ec1] = std::from_chars(s.data(), s.data() + dash, ms);
+        auto [p2, ec2] = std::from_chars(s.data() + dash + 1, s.data() + s.size(), seq);
+        if (ec1 != std::errc{} || p1 != s.data() + dash || ec2 != std::errc{} || p2 != s.data() + s.size()) return false;
+        out.ms = ms;
+        out.seq = seq;
+        return true;
+    }
+
+    bool xadd(std::string_view key, std::string_view id_str,
+              const std::vector<std::pair<std::string_view, std::string_view>>& fields,
+              StreamId& out_id, bool& wrong_type, std::string& err_msg) {
+        wrong_type = false;
+        StreamData* sd = get_or_create_struct<StreamData>(key, ValueType::Stream, wrong_type);
+        if (!sd) { if (!wrong_type) err_msg = "OOM maxmemory reached"; return false; }
+
+        StreamId id{};
+        if (id_str == "*") {
+            uint64_t now = wall_ms();
+            if (now > sd->last_id.ms) { id.ms = now; id.seq = 0; }
+            else { id.ms = sd->last_id.ms; id.seq = sd->last_id.seq + 1; }
+        } else {
+            if (!parse_stream_id(id_str, id, false)) {
+                err_msg = "ERR Invalid stream ID specified as stream command argument";
+                return false;
+            }
+            if (id.ms == 0 && id.seq == 0) {
+                err_msg = "ERR The ID specified in XADD must be greater than 0-0";
+                return false;
+            }
+            if (!sd->entries.empty() && id <= sd->last_id) {
+                err_msg = "ERR The ID specified in XADD is equal or smaller than the target stream top item";
+                return false;
+            }
+        }
+
+        StreamEntry ent;
+        ent.id = id;
+        ent.fields.reserve(fields.size());
+        for (const auto& [fk, fv] : fields) ent.fields.emplace_back(std::string(fk), std::string(fv));
+        size_t sz = ent.approx_payload();
+        sd->last_id = id;
+        sd->payload_bytes += sz;
+        struct_bytes_ += sz + 32;
+        sd->entries.push_back(std::move(ent));
+        out_id = id;
+
+        if (wal_fd_ >= 0) {
+            std::string enc;
+            enc.reserve(20 + sz);
+            auto app_raw = [&](const void* p, size_t n) {
+                enc.append(reinterpret_cast<const char*>(p), n);
+            };
+            uint32_t nf = static_cast<uint32_t>(fields.size());
+            app_raw(&id.ms, 8);
+            app_raw(&id.seq, 8);
+            app_raw(&nf, 4);
+            for (const auto& [fk, fv] : fields) {
+                uint32_t fl = static_cast<uint32_t>(fk.size());
+                uint32_t vl = static_cast<uint32_t>(fv.size());
+                app_raw(&fl, 4); app_raw(fk.data(), fl);
+                app_raw(&vl, 4); app_raw(fv.data(), vl);
+            }
+            append_wal(16, key, enc, 0);
+        }
+        return true;
+    }
+
+    bool xlen(std::string_view key, size_t& out_len, bool& wrong_type) {
+        wrong_type = false;
+        out_len = 0;
+        StreamData* sd = find_struct<StreamData>(key, ValueType::Stream, wrong_type);
+        if (!sd) return !wrong_type;
+        out_len = sd->entries.size();
+        return true;
+    }
+
+    bool xrange(std::string_view key, StreamId start, StreamId end, bool rev, size_t count,
+                std::vector<StreamEntry>& out, bool& wrong_type) {
+        wrong_type = false;
+        out.clear();
+        StreamData* sd = find_struct<StreamData>(key, ValueType::Stream, wrong_type);
+        if (!sd) return !wrong_type;
+        if (!rev) {
+            for (const auto& e : sd->entries) {
+                if (e.id < start) continue;
+                if (e.id > end) break;
+                out.push_back(e);
+                if (count > 0 && out.size() >= count) break;
+            }
+        } else {
+            for (auto it = sd->entries.rbegin(); it != sd->entries.rend(); ++it) {
+                if (it->id > start) continue;
+                if (it->id < end) break;
+                out.push_back(*it);
+                if (count > 0 && out.size() >= count) break;
+            }
+        }
+        return true;
+    }
+
+    bool xread_after(std::string_view key, StreamId after_id, size_t count,
+                     std::vector<StreamEntry>& out, bool& wrong_type) {
+        wrong_type = false;
+        out.clear();
+        StreamData* sd = find_struct<StreamData>(key, ValueType::Stream, wrong_type);
+        if (!sd) return !wrong_type;
+        for (const auto& e : sd->entries) {
+            if (e.id > after_id) {
+                out.push_back(e);
+                if (count > 0 && out.size() >= count) break;
+            }
+        }
+        return true;
+    }
+
+    bool xdel(std::string_view key, StreamId id, bool& deleted, bool& wrong_type) {
+        wrong_type = false;
+        deleted = false;
+        StreamData* sd = find_struct<StreamData>(key, ValueType::Stream, wrong_type);
+        if (!sd) return !wrong_type;
+        for (auto it = sd->entries.begin(); it != sd->entries.end(); ++it) {
+            if (it->id == id) {
+                size_t sz = it->approx_payload();
+                sd->payload_bytes -= sz;
+                struct_bytes_ -= (sz + 32);
+                sd->entries.erase(it);
+                deleted = true;
+                if (wal_fd_ >= 0) {
+                    char enc[16];
+                    std::memcpy(enc, &id.ms, 8);
+                    std::memcpy(enc + 8, &id.seq, 8);
+                    append_wal(17, key, std::string_view(enc, 16), 0);
+                }
+                break;
+            }
+        }
+        return true;
+    }
+
     // ================= PERSISTENCE (Fork-less Atomic Snapshot + CRC32 WAL) =================
 
     bool enable_wal(const std::string& wal_path, bool fsync_every_write = false) {
@@ -1071,6 +1262,19 @@ public:
                     for (const auto& [mem, sc] : zd->scores) {
                         append_str(mem);
                         append_raw(&sc, sizeof(double));
+                    }
+                } else if (auto* std = std::get_if<StreamData>(&se->data)) {
+                    append_u64(std->last_id.ms);
+                    append_u64(std->last_id.seq);
+                    append_u32(static_cast<uint32_t>(std->entries.size()));
+                    for (const auto& e : std->entries) {
+                        append_u64(e.id.ms);
+                        append_u64(e.id.seq);
+                        append_u32(static_cast<uint32_t>(e.fields.size()));
+                        for (const auto& [fk, fv] : e.fields) {
+                            append_str(fk);
+                            append_str(fv);
+                        }
                     }
                 }
             }
@@ -1229,6 +1433,30 @@ public:
                     if (!expired) { bool ad = false, wt = false; tmp.zadd(key, sc, mem, ad, wt); }
                 }
                 if (!expired && exp_sec > 0) tmp.expire_key(key, static_cast<int64_t>(exp_sec - sec_now) * 1000LL);
+            } else if (vt == ValueType::Stream) {
+                uint64_t lms = 0, lseq = 0;
+                uint32_t n = 0;
+                if (!read_raw(&lms, 8) || !read_raw(&lseq, 8) || !read_raw(&n, 4)) return false;
+                for (uint32_t j = 0; j < n; ++j) {
+                    uint64_t ems = 0, eseq = 0;
+                    uint32_t nf = 0;
+                    if (!read_raw(&ems, 8) || !read_raw(&eseq, 8) || !read_raw(&nf, 4)) return false;
+                    std::vector<std::pair<std::string, std::string>> fbuf;
+                    fbuf.reserve(nf);
+                    for (uint32_t k = 0; k < nf; ++k) {
+                        std::string fk, fv;
+                        if (!read_str(fk) || !read_str(fv)) return false;
+                        fbuf.emplace_back(std::move(fk), std::move(fv));
+                    }
+                    if (!expired) {
+                        std::vector<std::pair<std::string_view, std::string_view>> fsv;
+                        fsv.reserve(fbuf.size());
+                        for (const auto& [fk, fv] : fbuf) fsv.emplace_back(fk, fv);
+                        StreamId out_id{}; bool wt = false; std::string err;
+                        tmp.xadd(key, std::to_string(ems) + "-" + std::to_string(eseq), fsv, out_id, wt, err);
+                    }
+                }
+                if (!expired && exp_sec > 0) tmp.expire_key(key, static_cast<int64_t>(exp_sec - sec_now) * 1000LL);
             } else {
                 return false;
             }
@@ -1286,6 +1514,8 @@ private:
     int wal_fd_ = -1;
     std::string wal_path_;
     bool wal_fsync_ = false;
+    bool wal_group_commit_ = false;
+    bool wal_dirty_ = false;
 
     static void fsync_parent_dir(const std::string& path) noexcept {
         size_t slash = path.find_last_of('/');
@@ -1580,7 +1810,11 @@ private:
             }
         }
         if (ok && wal_fsync_) {
-            ::fsync(wal_fd_);
+            if (wal_group_commit_) {
+                wal_dirty_ = true;
+            } else {
+                ::fsync(wal_fd_);
+            }
         }
     }
 
@@ -1725,6 +1959,43 @@ private:
                 case 15: { // ZREM
                     bool rm = false, wt = false;
                     zrem(key, val, rm, wt);
+                    break;
+                }
+                case 16: { // XADD
+                    if (val.size() >= 20) {
+                        uint64_t ems = 0, eseq = 0; uint32_t nf = 0;
+                        std::memcpy(&ems, val.data(), 8);
+                        std::memcpy(&eseq, val.data() + 8, 8);
+                        std::memcpy(&nf, val.data() + 16, 4);
+                        size_t off = 20;
+                        std::vector<std::pair<std::string_view, std::string_view>> fsv;
+                        bool valid = true;
+                        for (uint32_t fi = 0; fi < nf; ++fi) {
+                            if (val.size() - off < 4) { valid = false; break; }
+                            uint32_t fl = 0; std::memcpy(&fl, val.data() + off, 4); off += 4;
+                            if (val.size() - off < fl) { valid = false; break; }
+                            std::string_view fk(val.data() + off, fl); off += fl;
+                            if (val.size() - off < 4) { valid = false; break; }
+                            uint32_t vl = 0; std::memcpy(&vl, val.data() + off, 4); off += 4;
+                            if (val.size() - off < vl) { valid = false; break; }
+                            std::string_view fv(val.data() + off, vl); off += vl;
+                            fsv.emplace_back(fk, fv);
+                        }
+                        if (valid) {
+                            StreamId out_id{}; bool wt = false; std::string err;
+                            xadd(key, std::to_string(ems) + "-" + std::to_string(eseq), fsv, out_id, wt, err);
+                        }
+                    }
+                    break;
+                }
+                case 17: { // XDEL
+                    if (val.size() == 16) {
+                        StreamId id{};
+                        std::memcpy(&id.ms, val.data(), 8);
+                        std::memcpy(&id.seq, val.data() + 8, 8);
+                        bool del = false, wt = false;
+                        xdel(key, id, del, wt);
+                    }
                     break;
                 }
                 default:

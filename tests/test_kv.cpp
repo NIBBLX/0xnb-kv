@@ -529,7 +529,112 @@ void test_security_and_durability_regressions() {
     ::unlink((dir + "/shard_0.snap").c_str());
     ::unlink(wal_file.c_str());
     ::rmdir(dir.c_str());
+    // 6. BUG-13: Eviction under sparse hash table (20 MB flood into 2 MB shard cap)
+    {
+        Shard ev_shard;
+        ev_shard.configure(2ULL * 1024ULL * 1024ULL, EvictionPolicy::AllKeysLRU);
+        std::string val4k(4096, 'X');
+        for (int i = 0; i < 2000; ++i) {
+            auto r = ev_shard.set_string("ev:" + std::to_string(i), val4k);
+            CHECK(r.ok);
+        }
+        CHECK(ev_shard.memory_bytes() <= 2ULL * 1024ULL * 1024ULL);
+        CHECK(ev_shard.stats().evicted_keys > 0);
+    }
+
     std::cout << "[PASS] test_security_and_durability_regressions\n";
+}
+
+
+void test_v2_enterprise_features() {
+    std::string dir = "/tmp/oxnb_v2_" + std::to_string(::getpid());
+    ::mkdir(dir.c_str(), 0755);
+    ::unlink((dir + "/shard_0.wal").c_str());
+    ::unlink((dir + "/shard_0.snap").c_str());
+
+    // 1. Streams (XADD, XLEN, XRANGE, XREVRANGE, XREAD, XDEL) + WAL/Snapshot persistence
+    {
+        EngineConfig cfg;
+        cfg.num_shards = 1;
+        cfg.single_threaded = true; // Zero-mutex 1-core fast path!
+        cfg.data_dir = dir;
+        cfg.enable_wal = true;
+        cfg.wal_fsync = true;
+        cfg.wal_group_commit = true;
+        Engine eng(cfg);
+        ClientSessionState sess;
+        auto exec = [&](const std::vector<std::string>& parts) {
+            std::vector<std::string_view> svs;
+            for (const auto& p : parts) svs.emplace_back(p);
+            std::string out;
+            eng.execute_resp(svs, sess, out);
+            return out;
+        };
+
+        CHECK(exec({"XADD", "events", "1000-0", "type", "order", "amt", "499"}) == "$6\r\n1000-0\r\n");
+        CHECK(exec({"XADD", "events", "1000-1", "type", "paid", "amt", "499"}) == "$6\r\n1000-1\r\n");
+        CHECK(exec({"XADD", "events", "999-0", "bad", "id"}).rfind("-ERR", 0) == 0);
+        CHECK(exec({"XLEN", "events"}) == ":2\r\n");
+        CHECK(exec({"XRANGE", "events", "-", "+"}).find("1000-0") != std::string::npos);
+        CHECK(exec({"XREAD", "COUNT", "1", "STREAMS", "events", "1000-0"}).find("1000-1") != std::string::npos);
+        CHECK(exec({"XDEL", "events", "1000-0"}) == ":1\r\n");
+        CHECK(exec({"XLEN", "events"}) == ":1\r\n");
+
+        // 2. Geospatial (GEOADD, GEOPOS, GEODIST, GEOSEARCH)
+        CHECK(exec({"GEOADD", "cities", "85.3096", "23.3441", "Ranchi", "88.3639", "22.5726", "Kolkata"}) == ":2\r\n");
+        CHECK(exec({"GEOPOS", "cities", "Ranchi"}).find("85.309") != std::string::npos);
+        std::string dist_out = exec({"GEODIST", "cities", "Ranchi", "Kolkata", "km"});
+        CHECK(dist_out.find("32") != std::string::npos || dist_out.find("33") != std::string::npos);
+        std::string srch = exec({"GEOSEARCH", "cities", "FROMLONLAT", "85.3096", "23.3441", "BYRADIUS", "50", "km", "WITHDIST"});
+        CHECK(srch.find("Ranchi") != std::string::npos);
+        CHECK(srch.find("Kolkata") == std::string::npos);
+
+        // 3. Multi-User ACLs (ACL SETUSER, AUTH, NOPERM, ACL WHOAMI, ACL DELUSER)
+        CHECK(exec({"ACL", "SETUSER", "readonly_u", "on", ">ro_pass", "+@read", "-@write"}) == "+OK\r\n");
+        ClientSessionState ro_sess;
+        ro_sess.authed = false;
+        auto exec_ro = [&](const std::vector<std::string>& parts) {
+            std::vector<std::string_view> svs;
+            for (const auto& p : parts) svs.emplace_back(p);
+            std::string out;
+            eng.execute_resp(svs, ro_sess, out);
+            return out;
+        };
+        CHECK(exec_ro({"AUTH", "readonly_u", "wrong"}).rfind("-WRONGPASS", 0) == 0);
+        CHECK(exec_ro({"AUTH", "readonly_u", "ro_pass"}) == "+OK\r\n");
+        CHECK(exec_ro({"ACL", "WHOAMI"}) == "$10\r\nreadonly_u\r\n");
+        CHECK(exec_ro({"XLEN", "events"}) == ":1\r\n");
+        CHECK(exec_ro({"SET", "blocked", "1"}).rfind("-NOPERM", 0) == 0);
+        CHECK(exec({"ACL", "DELUSER", "readonly_u"}) == ":1\r\n");
+
+        eng.flush_wal_batch();
+        CHECK(eng.save_all());
+    }
+
+    // Verify Stream + Geo survived Snapshot v2 reload
+    {
+        EngineConfig cfg;
+        cfg.num_shards = 1;
+        cfg.data_dir = dir;
+        cfg.enable_wal = true;
+        Engine eng(cfg);
+        ClientSessionState sess;
+        auto exec = [&](const std::vector<std::string>& parts) {
+            std::vector<std::string_view> svs;
+            for (const auto& p : parts) svs.emplace_back(p);
+            std::string out;
+            eng.execute_resp(svs, sess, out);
+            return out;
+        };
+        CHECK(exec({"XLEN", "events"}) == ":1\r\n");
+        CHECK(exec({"XRANGE", "events", "-", "+"}).find("1000-1") != std::string::npos);
+        CHECK(exec({"GEOPOS", "cities", "Ranchi"}).find("85.309") != std::string::npos);
+    }
+
+    ::unlink((dir + "/shard_0.wal").c_str());
+    ::unlink((dir + "/shard_0.snap").c_str());
+    ::rmdir(dir.c_str());
+    std::cout << "[PASS] test_v2_enterprise_features\n";
 }
 
 int main() {
@@ -546,6 +651,7 @@ int main() {
     test_multithread_stress();
     test_advanced_features();
     test_security_and_durability_regressions();
-    std::cout << "ALL 11/11 TEST SUITES PASSED!\n";
+    test_v2_enterprise_features();
+    std::cout << "ALL 12/12 TEST SUITES PASSED!\n";
     return 0;
 }

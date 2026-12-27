@@ -2,6 +2,8 @@
 
 #include "oxnb/kv/common.hpp"
 #include "oxnb/kv/resp.hpp"
+#include "oxnb/kv/acl.hpp"
+#include "oxnb/kv/geo.hpp"
 #include "oxnb/kv/shard.hpp"
 
 #include <algorithm>
@@ -29,6 +31,11 @@ struct EngineConfig {
     std::string data_dir;
     bool enable_wal = false;
     bool wal_fsync = false;
+    bool wal_group_commit = false;
+    bool single_threaded = false;
+    bool is_replica = false;
+    std::string replica_host;
+    uint16_t replica_port = 0;
 };
 
 struct ClientMailbox {
@@ -73,19 +80,24 @@ struct ClientSessionState {
     bool authed = true;
     bool resp3 = false;
     bool in_multi = false;
+    bool is_repl_client = false;
+    std::string username = "default";
+    uint32_t acl_perms = kAclAll;
     std::vector<std::vector<std::string>> tx_queue;
     std::shared_ptr<ClientMailbox> mailbox;
 };
 
 class Engine {
 public:
-    explicit Engine(EngineConfig cfg = {}) : cfg_(std::move(cfg)) {
+    explicit Engine(EngineConfig cfg = {})
+        : cfg_(std::move(cfg)), acl_(cfg_.requirepass) {
         if (cfg_.num_shards == 0) cfg_.num_shards = 1;
         shards_.reserve(cfg_.num_shards);
         size_t per_shard_mem = cfg_.max_memory_bytes / cfg_.num_shards;
         for (uint32_t i = 0; i < cfg_.num_shards; ++i) {
             auto s = std::make_unique<AlignedShard>();
             s->shard.configure(per_shard_mem, cfg_.eviction_policy);
+            s->shard.set_wal_group_commit(cfg_.wal_group_commit);
             shards_.push_back(std::move(s));
         }
         if (!cfg_.data_dir.empty()) {
@@ -93,6 +105,7 @@ public:
             if (cfg_.enable_wal) {
                 for (uint32_t i = 0; i < cfg_.num_shards; ++i) {
                     shards_[i]->shard.enable_wal(wal_path(i), cfg_.wal_fsync);
+                    shards_[i]->shard.set_wal_group_commit(cfg_.wal_group_commit);
                 }
             }
         }
@@ -108,9 +121,22 @@ public:
     Engine& operator=(const Engine&) = delete;
 
     uint32_t num_shards() const noexcept { return cfg_.num_shards; }
-    bool auth_required() const noexcept { return !cfg_.requirepass.empty(); }
-    bool check_auth(std::string_view pass) const noexcept {
-        return constant_time_eq(cfg_.requirepass, pass);
+    bool is_replica() const noexcept { return cfg_.is_replica; }
+    bool auth_required() const { return acl_.default_requires_auth(); }
+    bool check_auth(std::string_view pass) const {
+        uint32_t perms = 0;
+        return acl_.authenticate("default", pass, perms);
+    }
+    void prefetch_key(std::string_view key) const noexcept {
+        uint32_t sid = shard_for_key(key, cfg_.num_shards);
+        shards_[sid]->shard.prefetch_key(key);
+    }
+    void flush_wal_batch() {
+        if (!cfg_.enable_wal || !cfg_.wal_fsync || !cfg_.wal_group_commit) return;
+        for (auto& s : shards_) {
+            OptLock lk(s->mtx, !(cfg_.single_threaded && cfg_.num_shards == 1));
+            s->shard.flush_wal_fsync();
+        }
     }
 
     std::shared_ptr<ClientMailbox> register_client(int wakeup_fd) {
@@ -128,6 +154,7 @@ public:
         std::lock_guard<std::mutex> lk(broker_mtx_);
         uint64_t cid = mb->client_id;
         clients_.erase(cid);
+        replica_clients_.erase(cid);
         // Remove Pub/Sub subscriptions
         auto sit = client_channels_.find(cid);
         if (sit != client_channels_.end()) {
@@ -334,8 +361,123 @@ private:
         Shard shard;
     };
 
+    struct OptLock {
+        std::mutex* m = nullptr;
+        OptLock(std::mutex& mtx, bool lock_now) : m(lock_now ? &mtx : nullptr) {
+            if (m) m->lock();
+        }
+        ~OptLock() { if (m) m->unlock(); }
+        OptLock(const OptLock&) = delete;
+        OptLock& operator=(const OptLock&) = delete;
+    };
+
     EngineConfig cfg_;
+    AclStore acl_;
     std::vector<std::unique_ptr<AlignedShard>> shards_;
+    std::unordered_set<uint64_t> replica_clients_;
+
+    static bool is_write_cmd(std::string_view cmd) noexcept {
+        return cmd == "SET" || cmd == "SETEX" || cmd == "PSETEX" || cmd == "DEL" ||
+               cmd == "EXPIRE" || cmd == "PEXPIRE" || cmd == "PERSIST" ||
+               cmd == "INCR" || cmd == "DECR" || cmd == "INCRBY" || cmd == "DECRBY" ||
+               cmd == "APPEND" || cmd == "MSET" ||
+               cmd == "HSET" || cmd == "HDEL" || cmd == "HINCRBY" ||
+               cmd == "HEXPIRE" || cmd == "HPEXPIRE" || cmd == "HPERSIST" ||
+               cmd == "LPUSH" || cmd == "RPUSH" || cmd == "LPOP" || cmd == "RPOP" ||
+               cmd == "SADD" || cmd == "SREM" ||
+               cmd == "ZADD" || cmd == "ZREM" || cmd == "ZINCRBY" ||
+               cmd == "GEOADD" || cmd == "XADD" || cmd == "XDEL" ||
+               cmd == "FLUSHDB" || cmd == "FLUSHALL";
+    }
+
+    static bool is_admin_cmd(std::string_view cmd) noexcept {
+        return cmd == "ACL" || cmd == "SAVE" || cmd == "BGSAVE" ||
+               cmd == "FLUSHDB" || cmd == "FLUSHALL" || cmd == "REPLSYNC";
+    }
+
+    void broadcast_to_replicas(const std::vector<std::string_view>& args) {
+        std::vector<std::shared_ptr<ClientMailbox>> targets;
+        {
+            std::lock_guard<std::mutex> lk(broker_mtx_);
+            if (replica_clients_.empty()) return;
+            targets.reserve(replica_clients_.size());
+            for (uint64_t rcid : replica_clients_) {
+                auto it = clients_.find(rcid);
+                if (it != clients_.end()) targets.push_back(it->second);
+            }
+        }
+        if (targets.empty()) return;
+        std::string wire;
+        wire.reserve(64);
+        RespWriter::append_array_hdr(wire, args.size());
+        for (auto a : args) RespWriter::append_bulk(wire, a);
+        for (const auto& mb : targets) mb->enqueue_push(wire);
+    }
+
+    void dump_full_sync_resp(std::string& out) {
+        // Dump all live keys across all shards as RESP commands for initial replica sync
+        auto emit_cmd = [&](std::initializer_list<std::string_view> parts) {
+            RespWriter::append_array_hdr(out, parts.size());
+            for (auto sv : parts) RespWriter::append_bulk(out, sv);
+        };
+        for (uint32_t sid = 0; sid < cfg_.num_shards; ++sid) {
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            auto& sh = shards_[sid]->shard;
+            size_t cursor = 0;
+            do {
+                auto [next_c, keys] = sh.scan(cursor, 256);
+                for (const auto& k : keys) {
+                    auto vt = sh.key_type(k);
+                    if (!vt) continue;
+                    if (*vt == ValueType::String) {
+                        std::optional<std::string> v; bool wt = false;
+                        if (sh.get_string(k, v, wt) && v) emit_cmd({"SET", k, *v});
+                    } else if (*vt == ValueType::Hash) {
+                        std::vector<std::pair<std::string, std::string>> hvs; bool wt = false;
+                        if (sh.hgetall(k, hvs, wt)) {
+                            for (const auto& [fk, fv] : hvs) emit_cmd({"HSET", k, fk, fv});
+                        }
+                    } else if (*vt == ValueType::List) {
+                        std::vector<std::string> items; bool wt = false;
+                        if (sh.lrange(k, 0, -1, items, wt)) {
+                            for (const auto& it : items) emit_cmd({"RPUSH", k, it});
+                        }
+                    } else if (*vt == ValueType::Set) {
+                        std::vector<std::string> mems; bool wt = false;
+                        if (sh.smembers(k, mems, wt)) {
+                            for (const auto& m : mems) emit_cmd({"SADD", k, m});
+                        }
+                    } else if (*vt == ValueType::ZSet) {
+                        std::vector<std::pair<std::string, double>> zs; bool wt = false;
+                        if (sh.zrange(k, 0, -1, false, true, zs, wt)) {
+                            for (const auto& [m, sc] : zs) { std::string scs = format_double(sc); emit_cmd({"ZADD", k, scs, m}); }
+                        }
+                    } else if (*vt == ValueType::Stream) {
+                        std::vector<StreamEntry> ents; bool wt = false;
+                        if (sh.xrange(k, {0, 0}, {UINT64_MAX, UINT64_MAX}, false, 0, ents, wt)) {
+                            for (const auto& e : ents) {
+                                std::string id_s = e.id.to_string();
+                                RespWriter::append_array_hdr(out, 3 + e.fields.size() * 2);
+                                RespWriter::append_bulk(out, "XADD");
+                                RespWriter::append_bulk(out, k);
+                                RespWriter::append_bulk(out, id_s);
+                                for (const auto& [fk, fv] : e.fields) {
+                                    RespWriter::append_bulk(out, fk);
+                                    RespWriter::append_bulk(out, fv);
+                                }
+                            }
+                        }
+                    }
+                    int64_t pttl = sh.pttl_key(k);
+                    if (pttl > 0) {
+                        std::string ps = std::to_string(pttl);
+                        emit_cmd({"PEXPIRE", k, ps});
+                    }
+                }
+                cursor = next_c;
+            } while (cursor != 0);
+        }
+    }
 
     // Pub/Sub & Client-Side Tracking broker
     std::atomic<uint64_t> next_client_id_{1};
@@ -424,15 +566,21 @@ private:
         }
         if (cmd == "AUTH") {
             if (args.size() == 2) {
-                if (!auth_required() || check_auth(args[1])) {
+                uint32_t perms = 0;
+                if (acl_.authenticate("default", args[1], perms)) {
                     sess.authed = true;
+                    sess.username = "default";
+                    sess.acl_perms = perms;
                     RespWriter::append_ok(out);
                 } else {
                     RespWriter::append_error(out, "WRONGPASS invalid username-password pair or user is disabled.");
                 }
             } else if (args.size() == 3) {
-                if (args[1] == "default" && (!auth_required() || check_auth(args[2]))) {
+                uint32_t perms = 0;
+                if (acl_.authenticate(args[1], args[2], perms)) {
                     sess.authed = true;
+                    sess.username = std::string(args[1]);
+                    sess.acl_perms = perms;
                     RespWriter::append_ok(out);
                 } else {
                     RespWriter::append_error(out, "WRONGPASS invalid username-password pair or user is disabled.");
@@ -454,11 +602,14 @@ private:
                 char opt_buf[16];
                 std::string_view opt = to_upper_cmd(args[i], opt_buf, sizeof(opt_buf));
                 if (opt == "AUTH" && i + 2 < args.size()) {
-                    if (args[i + 1] != "default" || (auth_required() && !check_auth(args[i + 2]))) {
+                    uint32_t perms = 0;
+                    if (!acl_.authenticate(args[i + 1], args[i + 2], perms)) {
                         RespWriter::append_error(out, "WRONGPASS invalid username-password pair");
                         return true;
                     }
                     sess.authed = true;
+                    sess.username = std::string(args[i + 1]);
+                    sess.acl_perms = perms;
                     i += 2;
                 }
             }
@@ -473,9 +624,9 @@ private:
             if (sess.resp3) RespWriter::append_map_hdr(out, 5);
             else            RespWriter::append_array_hdr(out, 10);
             RespWriter::append_bulk(out, "server");  RespWriter::append_bulk(out, "0xNB-KV");
-            RespWriter::append_bulk(out, "version"); RespWriter::append_bulk(out, "1.0.0");
+            RespWriter::append_bulk(out, "version"); RespWriter::append_bulk(out, "2.0.0");
             RespWriter::append_bulk(out, "proto");   RespWriter::append_int(out, proto);
-            RespWriter::append_bulk(out, "mode");    RespWriter::append_bulk(out, "standalone");
+            RespWriter::append_bulk(out, "mode");    RespWriter::append_bulk(out, cfg_.is_replica ? "replica" : "standalone");
             RespWriter::append_bulk(out, "shards");  RespWriter::append_int(out, cfg_.num_shards);
             return true;
         }
@@ -484,6 +635,48 @@ private:
             RespWriter::append_error(out, "NOAUTH Authentication required.");
             return true;
         }
+        // ACL & Replica read-only checks
+        if (!sess.is_repl_client) {
+            if (is_write_cmd(cmd)) {
+                if (cfg_.is_replica) {
+                    RespWriter::append_error(out, "READONLY You can't write against a read only replica.");
+                    return true;
+                }
+                if (!(sess.acl_perms & kAclWrite)) {
+                    RespWriter::append_error(out, "NOPERM this user has no permissions to run the '" + std::string(args[0]) + "' command");
+                    return true;
+                }
+            } else if (is_admin_cmd(cmd) && !(sess.acl_perms & kAclAdmin)) {
+                bool is_acl_whoami = false;
+                if (cmd == "ACL" && args.size() == 2) {
+                    char sb[16];
+                    is_acl_whoami = (to_upper_cmd(args[1], sb, sizeof(sb)) == "WHOAMI");
+                }
+                if (!is_acl_whoami) {
+                    RespWriter::append_error(out, "NOPERM this user has no permissions to run the '" + std::string(args[0]) + "' command");
+                    return true;
+                }
+            } else if (false) {
+                RespWriter::append_error(out, "NOPERM this user has no permissions to run the '" + std::string(args[0]) + "' command");
+                return true;
+            } else if (cmd != "PING" && cmd != "ECHO" && cmd != "QUIT" && cmd != "ROLE" && !(sess.acl_perms & kAclRead)) {
+                RespWriter::append_error(out, "NOPERM this user has no permissions to run the '" + std::string(args[0]) + "' command");
+                return true;
+            }
+        }
+        // Stream live write mutations to connected replicas after execution
+        struct ReplGuard {
+            Engine* eng;
+            const std::vector<std::string_view>& a;
+            bool active;
+            size_t out_before;
+            const std::string& out_ref;
+            ~ReplGuard() {
+                if (active && out_ref.size() > out_before && out_ref[out_before] != '-') {
+                    eng->broadcast_to_replicas(a);
+                }
+            }
+        } repl_guard{this, args, !cfg_.is_replica && is_write_cmd(cmd), out.size(), out};
 
         if (cmd == "PING") {
             if (args.size() == 1) RespWriter::append_pong(out);
@@ -647,7 +840,7 @@ private:
             bool wt = false;
             {
                 uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
-                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                OptLock lk(shards_[sid]->mtx, !(cfg_.single_threaded && cfg_.num_shards == 1));
                 shards_[sid]->shard.get_string(args[1], val, wt);
             }
             if (wt) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
@@ -699,7 +892,7 @@ private:
             SetResult res;
             {
                 uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
-                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                OptLock lk(shards_[sid]->mtx, !(cfg_.single_threaded && cfg_.num_shards == 1));
                 res = shards_[sid]->shard.set_string(args[1], args[2], opts);
             }
             if (res.ok) notify_key_mutation(args[1], cid);
@@ -1441,6 +1634,380 @@ private:
                     if (with_scores) RespWriter::append_bulk(out, format_double(sc));
                 }
             }
+            return true;
+        }
+
+        // ---- ACL COMMANDS ----
+        if (cmd == "ACL") {
+            if (args.size() < 2) { RespWriter::append_error(out, "ERR wrong number of arguments for 'acl' command"); return true; }
+            char sub_b[16];
+            std::string_view sub = to_upper_cmd(args[1], sub_b, sizeof(sub_b));
+            if (sub == "WHOAMI") {
+                RespWriter::append_bulk(out, sess.username);
+                return true;
+            }
+            if (sub == "USERS") {
+                auto us = acl_.list_users();
+                RespWriter::append_array_hdr(out, us.size());
+                for (const auto& u : us) RespWriter::append_bulk(out, u);
+                return true;
+            }
+            if (sub == "LIST") {
+                auto ls = acl_.describe_users();
+                RespWriter::append_array_hdr(out, ls.size());
+                for (const auto& l : ls) RespWriter::append_bulk(out, l);
+                return true;
+            }
+            if (sub == "SETUSER") {
+                if (args.size() < 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+                std::vector<std::string_view> rules(args.begin() + 3, args.end());
+                std::string err;
+                if (!acl_.set_user(args[2], rules, err)) RespWriter::append_error(out, err);
+                else RespWriter::append_ok(out);
+                return true;
+            }
+            if (sub == "DELUSER") {
+                if (args.size() < 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+                std::vector<std::string_view> names(args.begin() + 2, args.end());
+                std::string err;
+                size_t n = acl_.del_users(names, err);
+                if (!err.empty()) RespWriter::append_error(out, err);
+                else RespWriter::append_int(out, static_cast<int64_t>(n));
+                return true;
+            }
+            RespWriter::append_error(out, "ERR unknown ACL subcommand");
+            return true;
+        }
+
+        // ---- REPLICATION COMMANDS (ROLE, REPLSYNC) ----
+        if (cmd == "ROLE") {
+            if (cfg_.is_replica) {
+                RespWriter::append_array_hdr(out, 4);
+                RespWriter::append_bulk(out, "slave");
+                RespWriter::append_bulk(out, cfg_.replica_host);
+                RespWriter::append_int(out, cfg_.replica_port);
+                RespWriter::append_bulk(out, "connected");
+            } else {
+                size_t rcnt = 0;
+                { std::lock_guard<std::mutex> lk(broker_mtx_); rcnt = replica_clients_.size(); }
+                RespWriter::append_array_hdr(out, 2);
+                RespWriter::append_bulk(out, "master");
+                RespWriter::append_int(out, static_cast<int64_t>(rcnt));
+            }
+            return true;
+        }
+        if (cmd == "REPLSYNC") {
+            if (!sess.mailbox) {
+                RespWriter::append_error(out, "ERR REPLSYNC requires server connection");
+                return true;
+            }
+            {
+                std::lock_guard<std::mutex> lk(broker_mtx_);
+                replica_clients_.insert(cid);
+            }
+            RespWriter::append_simple(out, "FULLRESYNC");
+            dump_full_sync_resp(out);
+            return true;
+        }
+
+        // ---- GEOSPATIAL COMMANDS (52-bit WGS84 Geohash on ZSet) ----
+        if (cmd == "GEOADD") {
+            if (args.size() < 5 || ((args.size() - 2) % 3) != 0) {
+                RespWriter::append_error(out, "ERR wrong number of arguments for 'geoadd' command");
+                return true;
+            }
+            int64_t added_cnt = 0;
+            bool wt = false, ok = true;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                for (size_t i = 2; i < args.size(); i += 3) {
+                    double lon = 0, lat = 0;
+                    if (!parse_double(args[i], lon) || !parse_double(args[i + 1], lat) || !GeoCodec::valid_coords(lon, lat)) {
+                        RespWriter::append_error(out, "ERR invalid longitude,latitude pair");
+                        return true;
+                    }
+                    double score = static_cast<double>(GeoCodec::encode_52bit(lon, lat));
+                    bool ad = false;
+                    if (!shards_[sid]->shard.zadd(args[1], score, args[i + 2], ad, wt)) { ok = false; break; }
+                    if (ad) ++added_cnt;
+                }
+            }
+            if (!ok) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else {
+                if (added_cnt > 0) notify_key_mutation(args[1], cid);
+                RespWriter::append_int(out, added_cnt);
+            }
+            return true;
+        }
+        if (cmd == "GEOPOS") {
+            if (args.size() < 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            RespWriter::append_array_hdr(out, args.size() - 2);
+            for (size_t i = 2; i < args.size(); ++i) {
+                std::optional<double> sc; bool wt = false;
+                if (!shards_[sid]->shard.zscore(args[1], args[i], sc, wt)) {
+                    out.clear();
+                    RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+                    return true;
+                }
+                if (!sc) {
+                    RespWriter::append_null_bulk(out, sess.resp3);
+                } else {
+                    double lon = 0, lat = 0;
+                    GeoCodec::decode_52bit(static_cast<uint64_t>(*sc), lon, lat);
+                    RespWriter::append_array_hdr(out, 2);
+                    RespWriter::append_bulk(out, format_double(lon));
+                    RespWriter::append_bulk(out, format_double(lat));
+                }
+            }
+            return true;
+        }
+        if (cmd == "GEODIST") {
+            if (args.size() < 4 || args.size() > 5) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            double factor = 1.0;
+            if (args.size() == 5 && !GeoCodec::unit_to_meters(args[4], factor)) {
+                RespWriter::append_error(out, "ERR unsupported unit provided. please use M, KM, FT, MI");
+                return true;
+            }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            std::optional<double> s1, s2; bool wt = false;
+            if (!shards_[sid]->shard.zscore(args[1], args[2], s1, wt) ||
+                !shards_[sid]->shard.zscore(args[1], args[3], s2, wt)) {
+                RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+                return true;
+            }
+            if (!s1 || !s2) { RespWriter::append_null_bulk(out, sess.resp3); return true; }
+            double lon1 = 0, lat1 = 0, lon2 = 0, lat2 = 0;
+            GeoCodec::decode_52bit(static_cast<uint64_t>(*s1), lon1, lat1);
+            GeoCodec::decode_52bit(static_cast<uint64_t>(*s2), lon2, lat2);
+            double dist = GeoCodec::haversine_meters(lon1, lat1, lon2, lat2) / factor;
+            RespWriter::append_bulk(out, format_double(dist));
+            return true;
+        }
+        if (cmd == "GEOSEARCH") {
+            // GEOSEARCH key FROMLONLAT lon lat BYRADIUS radius m|km|mi|ft [ASC|DESC] [COUNT n] [WITHDIST]
+            if (args.size() < 8) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            double clon = 0, clat = 0, rad = 0, factor = 1.0;
+            bool desc = false, with_dist = false;
+            size_t count = 0;
+            for (size_t i = 2; i < args.size(); ++i) {
+                char o[16]; auto tok = to_upper_cmd(args[i], o, sizeof(o));
+                if (tok == "FROMLONLAT" && i + 2 < args.size()) {
+                    if (!parse_double(args[i + 1], clon) || !parse_double(args[i + 2], clat) || !GeoCodec::valid_coords(clon, clat)) {
+                        RespWriter::append_error(out, "ERR invalid coordinates"); return true;
+                    }
+                    i += 2;
+                } else if (tok == "BYRADIUS" && i + 2 < args.size()) {
+                    if (!parse_double(args[i + 1], rad) || rad < 0 || !GeoCodec::unit_to_meters(args[i + 2], factor)) {
+                        RespWriter::append_error(out, "ERR invalid radius or unit"); return true;
+                    }
+                    i += 2;
+                } else if (tok == "ASC") { desc = false; }
+                else if (tok == "DESC") { desc = true; }
+                else if (tok == "WITHDIST") { with_dist = true; }
+                else if (tok == "COUNT" && i + 1 < args.size()) {
+                    uint64_t c = 0; if (!parse_u64(args[++i], c)) { RespWriter::append_error(out, "ERR invalid COUNT"); return true; }
+                    count = static_cast<size_t>(c);
+                }
+            }
+            double max_m = rad * factor;
+            std::vector<std::pair<std::string, double>> all_items; bool wt = false;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                if (!shards_[sid]->shard.zrange(args[1], 0, -1, false, true, all_items, wt)) {
+                    RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+                    return true;
+                }
+            }
+            struct GeoHit { std::string mem; double dist; };
+            std::vector<GeoHit> hits;
+            for (const auto& [mem, sc] : all_items) {
+                double lon = 0, lat = 0;
+                GeoCodec::decode_52bit(static_cast<uint64_t>(sc), lon, lat);
+                double dm = GeoCodec::haversine_meters(clon, clat, lon, lat);
+                if (dm <= max_m) hits.push_back({mem, dm / factor});
+            }
+            std::sort(hits.begin(), hits.end(), [&](const GeoHit& a, const GeoHit& b) {
+                return desc ? (a.dist > b.dist) : (a.dist < b.dist);
+            });
+            if (count > 0 && hits.size() > count) hits.resize(count);
+            RespWriter::append_array_hdr(out, hits.size());
+            for (const auto& h : hits) {
+                if (with_dist) {
+                    RespWriter::append_array_hdr(out, 2);
+                    RespWriter::append_bulk(out, h.mem);
+                    RespWriter::append_bulk(out, format_double(h.dist));
+                } else {
+                    RespWriter::append_bulk(out, h.mem);
+                }
+            }
+            return true;
+        }
+
+        // ---- STREAM COMMANDS (XADD, XLEN, XRANGE, XREVRANGE, XREAD, XDEL) ----
+        if (cmd == "XADD") {
+            if (args.size() < 5 || ((args.size() - 3) % 2) != 0) {
+                RespWriter::append_error(out, "ERR wrong number of arguments for 'xadd' command");
+                return true;
+            }
+            std::vector<std::pair<std::string_view, std::string_view>> fields;
+            fields.reserve((args.size() - 3) / 2);
+            for (size_t i = 3; i < args.size(); i += 2) fields.emplace_back(args[i], args[i + 1]);
+            StreamId out_id{}; bool wt = false; std::string err;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                if (!shards_[sid]->shard.xadd(args[1], args[2], fields, out_id, wt, err)) {
+                    if (wt) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+                    else RespWriter::append_error(out, err.empty() ? "ERR XADD failed" : err);
+                    return true;
+                }
+            }
+            notify_key_mutation(args[1], cid);
+            RespWriter::append_bulk(out, out_id.to_string());
+            return true;
+        }
+        if (cmd == "XLEN") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+            std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+            size_t n = 0; bool wt = false;
+            if (!shards_[sid]->shard.xlen(args[1], n, wt)) RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+            else RespWriter::append_int(out, static_cast<int64_t>(n));
+            return true;
+        }
+        if (cmd == "XRANGE" || cmd == "XREVRANGE") {
+            if (args.size() < 4) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            bool rev = (cmd == "XREVRANGE");
+            auto parse_bound = [&](std::string_view s, bool is_upper, StreamId& id) -> bool {
+                if (s == "-") { id = {0, 0}; return true; }
+                if (s == "+") { id = {UINT64_MAX, UINT64_MAX}; return true; }
+                return Shard::parse_stream_id(s, id, is_upper);
+            };
+            StreamId s_id{}, e_id{};
+            if (!parse_bound(args[2], rev, s_id) || !parse_bound(args[3], !rev, e_id)) {
+                RespWriter::append_error(out, "ERR Invalid stream ID");
+                return true;
+            }
+            size_t count = 0;
+            if (args.size() >= 6) {
+                char o[16];
+                if (to_upper_cmd(args[4], o, sizeof(o)) == "COUNT") {
+                    uint64_t c = 0;
+                    if (!parse_u64(args[5], c)) { RespWriter::append_error(out, "ERR invalid COUNT"); return true; }
+                    count = static_cast<size_t>(c);
+                }
+            }
+            std::vector<StreamEntry> ents; bool wt = false;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                if (!shards_[sid]->shard.xrange(args[1], s_id, e_id, rev, count, ents, wt)) {
+                    RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+                    return true;
+                }
+            }
+            RespWriter::append_array_hdr(out, ents.size());
+            for (const auto& e : ents) {
+                RespWriter::append_array_hdr(out, 2);
+                RespWriter::append_bulk(out, e.id.to_string());
+                RespWriter::append_array_hdr(out, e.fields.size() * 2);
+                for (const auto& [fk, fv] : e.fields) {
+                    RespWriter::append_bulk(out, fk);
+                    RespWriter::append_bulk(out, fv);
+                }
+            }
+            return true;
+        }
+        if (cmd == "XREAD") {
+            // XREAD [COUNT n] STREAMS k1 [k2...] id1 [id2...]
+            size_t count = 0;
+            size_t pos = 1;
+            if (pos + 1 < args.size()) {
+                char o[16];
+                if (to_upper_cmd(args[pos], o, sizeof(o)) == "COUNT") {
+                    uint64_t c = 0;
+                    if (!parse_u64(args[pos + 1], c)) { RespWriter::append_error(out, "ERR invalid COUNT"); return true; }
+                    count = static_cast<size_t>(c);
+                    pos += 2;
+                }
+            }
+            if (pos >= args.size()) { RespWriter::append_error(out, "ERR syntax error"); return true; }
+            char s_o[16];
+            if (to_upper_cmd(args[pos], s_o, sizeof(s_o)) != "STREAMS") {
+                RespWriter::append_error(out, "ERR syntax error: expected STREAMS");
+                return true;
+            }
+            ++pos;
+            size_t rem = args.size() - pos;
+            if (rem < 2 || (rem % 2) != 0) { RespWriter::append_error(out, "ERR Unbalanced XREAD list of streams"); return true; }
+            size_t nstreams = rem / 2;
+            std::vector<std::pair<std::string_view, std::vector<StreamEntry>>> results;
+            for (size_t i = 0; i < nstreams; ++i) {
+                std::string_view skey = args[pos + i];
+                std::string_view sid_str = args[pos + nstreams + i];
+                StreamId after_id{};
+                if (sid_str == "0" || sid_str == "0-0") after_id = {0, 0};
+                else if (!Shard::parse_stream_id(sid_str, after_id, false)) {
+                    RespWriter::append_error(out, "ERR Invalid stream ID"); return true;
+                }
+                std::vector<StreamEntry> ents; bool wt = false;
+                {
+                    uint32_t sid = shard_for_key(skey, cfg_.num_shards);
+                    std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                    if (!shards_[sid]->shard.xread_after(skey, after_id, count, ents, wt)) {
+                        RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+                        return true;
+                    }
+                }
+                if (!ents.empty()) results.emplace_back(skey, std::move(ents));
+            }
+            if (results.empty()) {
+                RespWriter::append_null_bulk(out, sess.resp3);
+                return true;
+            }
+            RespWriter::append_array_hdr(out, results.size());
+            for (const auto& [skey, ents] : results) {
+                RespWriter::append_array_hdr(out, 2);
+                RespWriter::append_bulk(out, skey);
+                RespWriter::append_array_hdr(out, ents.size());
+                for (const auto& e : ents) {
+                    RespWriter::append_array_hdr(out, 2);
+                    RespWriter::append_bulk(out, e.id.to_string());
+                    RespWriter::append_array_hdr(out, e.fields.size() * 2);
+                    for (const auto& [fk, fv] : e.fields) {
+                        RespWriter::append_bulk(out, fk);
+                        RespWriter::append_bulk(out, fv);
+                    }
+                }
+            }
+            return true;
+        }
+        if (cmd == "XDEL") {
+            if (args.size() < 3) { RespWriter::append_error(out, "ERR wrong number of arguments"); return true; }
+            int64_t del_cnt = 0; bool wt = false;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                for (size_t i = 2; i < args.size(); ++i) {
+                    StreamId id{};
+                    if (!Shard::parse_stream_id(args[i], id, false)) {
+                        RespWriter::append_error(out, "ERR Invalid stream ID"); return true;
+                    }
+                    bool d = false;
+                    if (!shards_[sid]->shard.xdel(args[1], id, d, wt)) {
+                        RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value");
+                        return true;
+                    }
+                    if (d) ++del_cnt;
+                }
+            }
+            if (del_cnt > 0) notify_key_mutation(args[1], cid);
+            RespWriter::append_int(out, del_cnt);
             return true;
         }
 

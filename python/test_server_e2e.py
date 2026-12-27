@@ -248,6 +248,91 @@ def test_server_e2e_and_fuzz():
         shutil.rmtree(data_dir, ignore_errors=True)
 
 
+
+def test_v2_replication_and_enterprise():
+    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    srv_bin = os.environ.get("OXNB_SERVER_BIN", os.path.join(root_dir, "build", "oxnb_kv_server"))
+    p_port = 16480
+    r_port = 16481
+    pw = "repl_secret_v2"
+    p_dir = tempfile.mkdtemp(prefix="oxnb_primary_")
+    r_dir = tempfile.mkdtemp(prefix="oxnb_replica_")
+    primary = subprocess.Popen(
+        [srv_bin, "--host", "127.0.0.1", "--port", str(p_port), "--threads", "2",
+         "--data-dir", p_dir, "--wal", "--wal-fsync", "--requirepass", pw, "--quiet"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    replica = None
+    try:
+        for _ in range(50):
+            try:
+                with socket.create_connection(("127.0.0.1", p_port), timeout=0.2): break
+            except OSError: time.sleep(0.05)
+
+        # Write pre-sync data to Primary (String, Geo, Stream)
+        with socket.create_connection(("127.0.0.1", p_port), timeout=3.0) as s:
+            s.sendall(resp_cmd("AUTH", "default", pw))
+            assert read_resp(s) == ("simple", "OK")
+            s.sendall(resp_cmd("SET", "pre_sync", "hello_primary"))
+            assert read_resp(s) == ("simple", "OK")
+            s.sendall(resp_cmd("GEOADD", "geo:hub", "85.3096", "23.3441", "Ranchi"))
+            assert read_resp(s) == ("int", 1)
+            s.sendall(resp_cmd("XADD", "s:log", "100-0", "msg", "boot"))
+            assert read_resp(s) == ("bulk", b"100-0")
+
+        # Start Replica pointing at Primary
+        replica = subprocess.Popen(
+            [srv_bin, "--host", "127.0.0.1", "--port", str(r_port), "--threads", "2",
+             "--data-dir", r_dir, "--requirepass", pw,
+             "--replicaof", "127.0.0.1", str(p_port), "--masterauth", pw, "--quiet"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        for _ in range(50):
+            try:
+                with socket.create_connection(("127.0.0.1", r_port), timeout=0.2): break
+            except OSError: time.sleep(0.05)
+
+        # Wait briefly for FULLRESYNC, then send live mutation to Primary
+        time.sleep(0.2)
+        with socket.create_connection(("127.0.0.1", p_port), timeout=3.0) as ps:
+            ps.sendall(resp_cmd("AUTH", "default", pw))
+            assert read_resp(ps) == ("simple", "OK")
+            ps.sendall(resp_cmd("SET", "live_key", "streamed_realtime"))
+            assert read_resp(ps) == ("simple", "OK")
+            ps.sendall(resp_cmd("ROLE"))
+            role = read_resp(ps)
+            assert role[0] == "array" and role[1][0] == ("bulk", b"master") and role[1][1][1] >= 1, role
+
+        # Verify Replica has BOTH pre-sync AND live-streamed data, and rejects client writes (READONLY)
+        time.sleep(0.2)
+        with socket.create_connection(("127.0.0.1", r_port), timeout=3.0) as rs:
+            rs.sendall(resp_cmd("AUTH", "default", pw))
+            assert read_resp(rs) == ("simple", "OK")
+            rs.sendall(resp_cmd("GET", "pre_sync"))
+            assert read_resp(rs) == ("bulk", b"hello_primary")
+            rs.sendall(resp_cmd("GET", "live_key"))
+            assert read_resp(rs) == ("bulk", b"streamed_realtime")
+            rs.sendall(resp_cmd("XLEN", "s:log"))
+            assert read_resp(rs) == ("int", 1)
+            rs.sendall(resp_cmd("SET", "illegal", "write"))
+            ro_err = read_resp(rs)
+            assert ro_err[0] == "error" and "READONLY" in ro_err[1], ro_err
+            rs.sendall(resp_cmd("ROLE"))
+            rrole = read_resp(rs)
+            assert rrole[0] == "array" and rrole[1][0] == ("bulk", b"slave"), rrole
+
+        print("[PASS] v2.0.0 Live Primary-Replica Streaming Replication + Streams + Geo + READONLY")
+    finally:
+        for p in (replica, primary):
+            if p:
+                p.terminate()
+                try: p.wait(timeout=5)
+                except subprocess.TimeoutExpired: p.kill()
+        shutil.rmtree(p_dir, ignore_errors=True)
+        shutil.rmtree(r_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_embedded_sdk()
     test_server_e2e_and_fuzz()
+    test_v2_replication_and_enterprise()

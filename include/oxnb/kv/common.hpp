@@ -21,6 +21,7 @@ enum class ValueType : uint8_t {
     List   = 2,
     Set    = 3,
     ZSet   = 4,
+    Stream = 5,
 };
 
 enum class EvictionPolicy : uint8_t {
@@ -38,6 +39,7 @@ inline const char* value_type_name(ValueType t) noexcept {
         case ValueType::List:   return "list";
         case ValueType::Set:    return "set";
         case ValueType::ZSet:   return "zset";
+        case ValueType::Stream: return "stream";
     }
     return "none";
 }

@@ -62,6 +62,13 @@ public:
 
     // Find slot index for `key` with precomputed `hash`, or -1 if not found.
     // `get_key(const SlotEntry&)` returns std::string_view.
+    void prefetch(uint64_t hash) const noexcept {
+        if (capacity_ == 0) return;
+        const size_t offset = static_cast<size_t>(h1(hash)) & (capacity_ - 1);
+        __builtin_prefetch(ctrl_.data() + offset, 0, 1);
+        __builtin_prefetch(slots_.data() + offset, 0, 1);
+    }
+
     template <typename GetKeyFn>
     int64_t find(std::string_view key, uint64_t hash, GetKeyFn&& get_key) const noexcept {
         const uint8_t tag = h2(hash);
