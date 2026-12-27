@@ -567,7 +567,7 @@ bool parse_mem_arg(const std::string& s, size_t& out) {
 }
 
 void print_usage() {
-    std::cout << "0xNB-KV v3.0.0 — Pure C++20 Thread-per-Core RESP2/RESP3 KV Engine\n"
+    std::cout << "0xNB-KV v4.1.0 — Pure C++20 Thread-per-Core RESP2/RESP3 KV Engine\n"
               << "Usage: oxnb_kv_server [options]\n"
               << "  --host <ip>          Bind IP (default: 127.0.0.1)\n"
               << "  --port <port>        TCP port (default: 6379)\n"
@@ -689,7 +689,7 @@ int main(int argc, char** argv) {
     Engine engine(cfg);
 
     if (!quiet) {
-        std::cout << "[0xNB-KV v3.0.0] Listening on " << host << ":" << port
+        std::cout << "[0xNB-KV v4.1.0] Listening on " << host << ":" << port
                   << (unix_path.empty() ? "" : (" + unix:" + unix_path))
                   << " | threads=" << threads
                   << " | shards=" << cfg.num_shards

@@ -327,7 +327,7 @@ def test_v2_replication_and_enterprise():
             assert read_resp(ps) == ("simple", "OK")
             ps.sendall(resp_cmd("HELLO", "3"))
             h_raw = ps.recv(4096)
-            assert b"3.0.0" in h_raw, f"Expected 3.0.0 in HELLO: {h_raw}"
+            assert b"4.1.0" in h_raw, f"Expected 3.0.0 in HELLO: {h_raw}"
 
         # Raw PSYNC partial delta resync test on primary
         with socket.create_connection(("127.0.0.1", p_port), timeout=3.0) as ps1:
@@ -349,7 +349,49 @@ def test_v2_replication_and_enterprise():
             cont_blob = ps2.recv(65536)
             assert b"+CONTINUE " in cont_blob and b"psync_delta_k" in cont_blob, f"PSYNC CONTINUE failed: {cont_blob}"
 
-        print("[PASS] v3.0.0 Live Primary-Replica + PSYNC Delta Resync + Streams + Geo + READONLY")
+        # v4.0.0: Live 0xNB-Lua EVAL on Primary -> replicated to Replica + Replica EVAL_RO + Gas Bomb Defense
+        with socket.create_connection(("127.0.0.1", p_port), timeout=3.0) as ps:
+            ps.sendall(resp_cmd("AUTH", "default", pw))
+            assert read_resp(ps) == ("simple", "OK")
+            ps.sendall(resp_cmd("EVAL", "redis.call('SET', KEYS[1], ARGV[1]) return tonumber(ARGV[1]) * 2", "1", "lua_repl_k", "21"))
+            assert read_resp(ps) == ("int", 42)
+            # Red-team infinite loop killed immediately without freezing server
+            ps.sendall(resp_cmd("EVAL", "while true do end", "0"))
+            g_err = read_resp(ps)
+            assert g_err[0] == "error" and "gas limit" in g_err[1], g_err
+
+        time.sleep(0.2)
+        with socket.create_connection(("127.0.0.1", r_port), timeout=3.0) as rs:
+            rs.sendall(resp_cmd("AUTH", "default", pw))
+            assert read_resp(rs) == ("simple", "OK")
+            # Replica received Lua write and allows EVAL_RO, blocks write EVAL
+            rs.sendall(resp_cmd("EVAL_RO", "return redis.call('GET', KEYS[1])", "1", "lua_repl_k"))
+            assert read_resp(rs) == ("bulk", b"21")
+            rs.sendall(resp_cmd("EVAL", "return 1", "0"))
+            r_err = read_resp(rs)
+            assert r_err[0] == "error" and "READONLY" in r_err[1], r_err
+
+        # v4.1.0: Live Bitmaps + HyperLogLog + AVX2 Vector Similarity Search
+        with socket.create_connection(("127.0.0.1", p_port), timeout=3.0) as ps:
+            ps.sendall(resp_cmd("AUTH", "default", pw))
+            assert read_resp(ps) == ("simple", "OK")
+            ps.sendall(resp_cmd("SETBIT", "live_bm", "42", "1"))
+            assert read_resp(ps) == ("int", 0)
+            ps.sendall(resp_cmd("BITCOUNT", "live_bm"))
+            assert read_resp(ps) == ("int", 1)
+            ps.sendall(resp_cmd("PFADD", "live_hll", "u1", "u2", "u3", "u1"))
+            assert read_resp(ps) == ("int", 1)
+            ps.sendall(resp_cmd("PFCOUNT", "live_hll"))
+            assert read_resp(ps) == ("int", 3)
+            ps.sendall(resp_cmd("VADD", "live_vec", "a", "1", "0", "0"))
+            assert read_resp(ps) == ("int", 1)
+            ps.sendall(resp_cmd("VADD", "live_vec", "b", "0", "1", "0"))
+            assert read_resp(ps) == ("int", 1)
+            ps.sendall(resp_cmd("VSEARCH", "live_vec", "1", "0.99", "0.01", "0"))
+            vres = read_resp(ps)
+            assert vres[0] == "array" and vres[1][0] == ("bulk", b"a"), vres
+
+        print("[PASS] v4.1.0 Complete: 0xNB-Lua + AVX2 Vectors + Bitmaps + HLL + PSYNC + Streams + Geo + Security")
     finally:
         for p in (replica, primary):
             if p:

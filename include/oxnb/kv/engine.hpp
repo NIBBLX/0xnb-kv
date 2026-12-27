@@ -4,6 +4,8 @@
 #include "oxnb/kv/resp.hpp"
 #include "oxnb/kv/acl.hpp"
 #include "oxnb/kv/geo.hpp"
+#include "oxnb/kv/lua_engine.hpp"
+#include "oxnb/kv/vector_index.hpp"
 #include "oxnb/kv/shard.hpp"
 
 #include <algorithm>
@@ -88,6 +90,8 @@ struct ClientSessionState {
     bool resp3 = false;
     bool in_multi = false;
     bool is_repl_client = false;
+    bool in_lua_ro = false;
+    uint32_t lua_depth = 0;
     std::string username = "default";
     uint32_t acl_perms = kAclAll;
     std::vector<std::vector<std::string>> tx_queue;
@@ -405,6 +409,8 @@ private:
 
     EngineConfig cfg_;
     AclStore acl_;
+    lua::ScriptCache lua_cache_;
+    VectorStore vectors_;
     std::vector<std::unique_ptr<AlignedShard>> shards_;
     std::unordered_set<uint64_t> replica_clients_;
 
@@ -419,6 +425,7 @@ private:
                cmd == "SADD" || cmd == "SREM" ||
                cmd == "ZADD" || cmd == "ZREM" || cmd == "ZINCRBY" ||
                cmd == "GEOADD" || cmd == "XADD" || cmd == "XDEL" ||
+               cmd == "SETBIT" || cmd == "PFADD" || cmd == "VADD" || cmd == "VDEL" ||
                cmd == "FLUSHDB" || cmd == "FLUSHALL";
     }
 
@@ -735,7 +742,7 @@ private:
             if (sess.resp3) RespWriter::append_map_hdr(out, 5);
             else            RespWriter::append_array_hdr(out, 10);
             RespWriter::append_bulk(out, "server");  RespWriter::append_bulk(out, "0xNB-KV");
-            RespWriter::append_bulk(out, "version"); RespWriter::append_bulk(out, "3.0.0");
+            RespWriter::append_bulk(out, "version"); RespWriter::append_bulk(out, "4.1.0");
             RespWriter::append_bulk(out, "proto");   RespWriter::append_int(out, proto);
             RespWriter::append_bulk(out, "mode");    RespWriter::append_bulk(out, cfg_.is_replica ? "replica" : "standalone");
             RespWriter::append_bulk(out, "shards");  RespWriter::append_int(out, cfg_.num_shards);
@@ -749,6 +756,10 @@ private:
         // ACL & Replica read-only checks
         if (!sess.is_repl_client) {
             if (is_write_cmd(cmd)) {
+                if (sess.in_lua_ro) {
+                    RespWriter::append_error(out, "ERR Write commands are not allowed from read-only scripts.");
+                    return true;
+                }
                 if (cfg_.is_replica) {
                     RespWriter::append_error(out, "READONLY You can't write against a read only replica.");
                     return true;
@@ -2141,6 +2152,332 @@ private:
             }
             if (del_cnt > 0) notify_key_mutation(args[1], cid);
             RespWriter::append_int(out, del_cnt);
+            return true;
+        }
+
+        // ---- BITMAPS (SETBIT, GETBIT, BITCOUNT) ----
+        if (cmd == "SETBIT") {
+            if (args.size() != 4) { RespWriter::append_error(out, "ERR wrong number of arguments for 'setbit' command"); return true; }
+            int64_t bit_off = 0, bit_val = 0;
+            static constexpr int64_t kMaxBitOffset = 64LL * 1024LL * 1024LL * 8LL; // 64 MiB cap (OOM safe)
+            if (!parse_int64(args[2], bit_off) || bit_off < 0 || bit_off >= kMaxBitOffset) {
+                RespWriter::append_error(out, "ERR bit offset is not an integer or out of range");
+                return true;
+            }
+            if (!parse_int64(args[3], bit_val) || (bit_val != 0 && bit_val != 1)) {
+                RespWriter::append_error(out, "ERR bit is not an integer or out of range");
+                return true;
+            }
+            int64_t old_bit = 0;
+            bool wt = false;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                std::optional<std::string> cur;
+                shards_[sid]->shard.get_string(args[1], cur, wt);
+                if (!wt) {
+                    std::string s = cur ? std::move(*cur) : std::string{};
+                    size_t byte_idx = static_cast<size_t>(bit_off >> 3);
+                    uint8_t mask = static_cast<uint8_t>(1U << (7U - static_cast<unsigned>(bit_off & 7)));
+                    if (byte_idx >= s.size()) s.resize(byte_idx + 1, '\0');
+                    old_bit = (static_cast<uint8_t>(s[byte_idx]) & mask) ? 1 : 0;
+                    if (bit_val) s[byte_idx] = static_cast<char>(static_cast<uint8_t>(s[byte_idx]) | mask);
+                    else         s[byte_idx] = static_cast<char>(static_cast<uint8_t>(s[byte_idx]) & ~mask);
+                    SetOptions sopts; sopts.keep_ttl = true;
+                    shards_[sid]->shard.set_string(args[1], s, sopts);
+                }
+            }
+            if (wt) { RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value"); return true; }
+            notify_key_mutation(args[1], cid);
+            RespWriter::append_int(out, old_bit);
+            return true;
+        }
+        if (cmd == "GETBIT") {
+            if (args.size() != 3) { RespWriter::append_error(out, "ERR wrong number of arguments for 'getbit' command"); return true; }
+            int64_t bit_off = 0;
+            if (!parse_int64(args[2], bit_off) || bit_off < 0) {
+                RespWriter::append_error(out, "ERR bit offset is not an integer or out of range");
+                return true;
+            }
+            int64_t bit_val = 0;
+            bool wt = false;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                std::optional<std::string> cur;
+                shards_[sid]->shard.get_string(args[1], cur, wt);
+                if (!wt && cur) {
+                    size_t byte_idx = static_cast<size_t>(bit_off >> 3);
+                    if (byte_idx < cur->size()) {
+                        uint8_t mask = static_cast<uint8_t>(1U << (7U - static_cast<unsigned>(bit_off & 7)));
+                        bit_val = (static_cast<uint8_t>((*cur)[byte_idx]) & mask) ? 1 : 0;
+                    }
+                }
+            }
+            if (wt) { RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value"); return true; }
+            RespWriter::append_int(out, bit_val);
+            return true;
+        }
+        if (cmd == "BITCOUNT") {
+            if (args.size() != 2 && args.size() != 4) {
+                RespWriter::append_error(out, "ERR wrong number of arguments for 'bitcount' command");
+                return true;
+            }
+            std::optional<std::string> cur;
+            bool wt = false;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                shards_[sid]->shard.get_string(args[1], cur, wt);
+            }
+            if (wt) { RespWriter::append_error(out, "WRONGTYPE Operation against a key holding the wrong kind of value"); return true; }
+            if (!cur || cur->empty()) { RespWriter::append_int(out, 0); return true; }
+            int64_t n = static_cast<int64_t>(cur->size());
+            int64_t start = 0, end = n - 1;
+            if (args.size() == 4) {
+                if (!parse_int64(args[2], start) || !parse_int64(args[3], end)) {
+                    RespWriter::append_error(out, "ERR value is not an integer or out of range");
+                    return true;
+                }
+                if (start < 0) start += n;
+                if (end < 0) end += n;
+                if (start < 0) start = 0;
+                if (end >= n) end = n - 1;
+            }
+            int64_t cnt = 0;
+            if (start <= end && start < n) {
+                for (int64_t i = start; i <= end; ++i) {
+                    cnt += __builtin_popcount(static_cast<unsigned>(static_cast<uint8_t>((*cur)[static_cast<size_t>(i)])));
+                }
+            }
+            RespWriter::append_int(out, cnt);
+            return true;
+        }
+
+        // ---- HYPERLOGLOG (PFADD, PFCOUNT) ----
+        if (cmd == "PFADD") {
+            if (args.size() < 2) { RespWriter::append_error(out, "ERR wrong number of arguments for 'pfadd' command"); return true; }
+            bool changed = false, wt = false, invalid_hll = false;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                std::optional<std::string> cur;
+                shards_[sid]->shard.get_string(args[1], cur, wt);
+                if (!wt) {
+                    std::string blob;
+                    if (!cur) {
+                        blob = HyperLogLog::create_empty();
+                        changed = true;
+                    } else if (!HyperLogLog::is_valid(*cur)) {
+                        invalid_hll = true;
+                    } else {
+                        blob = std::move(*cur);
+                    }
+                    if (!invalid_hll) {
+                        for (size_t i = 2; i < args.size(); ++i) {
+                            if (HyperLogLog::add(blob, args[i])) changed = true;
+                        }
+                        if (changed) {
+                            SetOptions sopts; sopts.keep_ttl = true;
+                            shards_[sid]->shard.set_string(args[1], blob, sopts);
+                        }
+                    }
+                }
+            }
+            if (wt || invalid_hll) { RespWriter::append_error(out, "WRONGTYPE Key is not a valid HyperLogLog string value."); return true; }
+            if (changed) notify_key_mutation(args[1], cid);
+            RespWriter::append_int(out, changed ? 1 : 0);
+            return true;
+        }
+        if (cmd == "PFCOUNT") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR wrong number of arguments for 'pfcount' command"); return true; }
+            std::optional<std::string> cur;
+            bool wt = false;
+            {
+                uint32_t sid = shard_for_key(args[1], cfg_.num_shards);
+                std::lock_guard<std::mutex> lk(shards_[sid]->mtx);
+                shards_[sid]->shard.get_string(args[1], cur, wt);
+            }
+            if (wt) { RespWriter::append_error(out, "WRONGTYPE Key is not a valid HyperLogLog string value."); return true; }
+            if (!cur) { RespWriter::append_int(out, 0); return true; }
+            if (!HyperLogLog::is_valid(*cur)) { RespWriter::append_error(out, "WRONGTYPE Key is not a valid HyperLogLog string value."); return true; }
+            RespWriter::append_int(out, static_cast<int64_t>(HyperLogLog::count(*cur)));
+            return true;
+        }
+
+        // ---- AVX2 AI VECTOR SIMILARITY SEARCH (VADD, VSEARCH, VDEL, VCARD) ----
+        if (cmd == "VADD") {
+            if (args.size() < 4) { RespWriter::append_error(out, "ERR usage: VADD <index> <id> <f1> [f2 ...]"); return true; }
+            std::vector<float> vec;
+            vec.reserve(args.size() - 3);
+            for (size_t i = 3; i < args.size(); ++i) {
+                double d = 0;
+                if (!parse_double(args[i], d)) { RespWriter::append_error(out, "ERR invalid float in VADD"); return true; }
+                vec.push_back(static_cast<float>(d));
+            }
+            bool added = false;
+            std::string err;
+            if (!vectors_.vadd(args[1], args[2], vec, added, err)) {
+                RespWriter::append_error(out, err);
+                return true;
+            }
+            RespWriter::append_int(out, added ? 1 : 0);
+            return true;
+        }
+        if (cmd == "VDEL") {
+            if (args.size() != 3) { RespWriter::append_error(out, "ERR usage: VDEL <index> <id>"); return true; }
+            RespWriter::append_int(out, vectors_.vdel(args[1], args[2]) ? 1 : 0);
+            return true;
+        }
+        if (cmd == "VCARD") {
+            if (args.size() != 2) { RespWriter::append_error(out, "ERR usage: VCARD <index>"); return true; }
+            RespWriter::append_int(out, static_cast<int64_t>(vectors_.vcard(args[1])));
+            return true;
+        }
+        if (cmd == "VSEARCH") {
+            if (args.size() < 4) { RespWriter::append_error(out, "ERR usage: VSEARCH <index> <k> <f1> [f2 ...]"); return true; }
+            int64_t k = 0;
+            if (!parse_int64(args[2], k) || k < 0 || k > 10000) {
+                RespWriter::append_error(out, "ERR invalid top-k in VSEARCH");
+                return true;
+            }
+            std::vector<float> q;
+            q.reserve(args.size() - 3);
+            for (size_t i = 3; i < args.size(); ++i) {
+                double d = 0;
+                if (!parse_double(args[i], d)) { RespWriter::append_error(out, "ERR invalid float in VSEARCH"); return true; }
+                q.push_back(static_cast<float>(d));
+            }
+            std::vector<VectorStore::SearchHit> hits;
+            std::string err;
+            if (!vectors_.vsearch(args[1], q, static_cast<size_t>(k), hits, err)) {
+                RespWriter::append_error(out, err);
+                return true;
+            }
+            RespWriter::append_array_hdr(out, hits.size() * 2);
+            for (const auto& h : hits) {
+                RespWriter::append_bulk(out, h.id);
+                RespWriter::append_bulk(out, format_double(static_cast<double>(h.score)));
+            }
+            return true;
+        }
+
+        // ---- 0xNB-LUA SANDBOXED SCRIPTING (EVAL, EVALSHA, EVAL_RO, EVALSHA_RO, SCRIPT) ----
+        if (cmd == "SCRIPT") {
+            if (args.size() < 2) {
+                RespWriter::append_error(out, "ERR wrong number of arguments for 'script' command");
+                return true;
+            }
+            char sb[16];
+            std::string_view sub = to_upper_cmd(args[1], sb, sizeof(sb));
+            if (sub == "LOAD") {
+                if (args.size() != 3) {
+                    RespWriter::append_error(out, "ERR wrong number of arguments for 'script|load' command");
+                    return true;
+                }
+                try {
+                    auto chunk = lua_cache_.compile_and_cache(args[2]);
+                    RespWriter::append_bulk(out, chunk->sha1);
+                } catch (const lua::LuaError& ex) {
+                    RespWriter::append_error(out, "ERR Error compiling script: " + ex.message);
+                }
+                return true;
+            }
+            if (sub == "EXISTS") {
+                RespWriter::append_array_hdr(out, args.size() - 2);
+                for (size_t i = 2; i < args.size(); ++i) {
+                    RespWriter::append_int(out, lua_cache_.exists(args[i]) ? 1 : 0);
+                }
+                return true;
+            }
+            if (sub == "FLUSH") {
+                if (!(sess.acl_perms & kAclAdmin)) {
+                    RespWriter::append_error(out, "NOPERM this user has no permissions to run 'SCRIPT FLUSH'");
+                    return true;
+                }
+                lua_cache_.flush();
+                RespWriter::append_ok(out);
+                return true;
+            }
+            RespWriter::append_error(out, "ERR Unknown SCRIPT subcommand");
+            return true;
+        }
+
+        if (cmd == "EVAL" || cmd == "EVALSHA" || cmd == "EVAL_RO" || cmd == "EVALSHA_RO") {
+            if (sess.lua_depth > 0) {
+                RespWriter::append_error(out, "ERR recursive EVAL/EVALSHA calls are not allowed");
+                return true;
+            }
+            const bool is_sha = (cmd == "EVALSHA" || cmd == "EVALSHA_RO");
+            const bool is_ro  = (cmd == "EVAL_RO" || cmd == "EVALSHA_RO");
+            if (!is_ro && cfg_.is_replica) {
+                RespWriter::append_error(out, "READONLY You can't run write-capable EVAL against a read only replica. Use EVAL_RO.");
+                return true;
+            }
+            if (args.size() < 3) {
+                RespWriter::append_error(out, "ERR wrong number of arguments for 'eval' command");
+                return true;
+            }
+            int64_t numkeys = 0;
+            if (!parse_int64(args[2], numkeys) || numkeys < 0) {
+                RespWriter::append_error(out, "ERR value is not an integer or out of range");
+                return true;
+            }
+            if (3ULL + static_cast<size_t>(numkeys) > args.size()) {
+                RespWriter::append_error(out, "ERR Number of keys can't be greater than number of args");
+                return true;
+            }
+
+            std::shared_ptr<const lua::LuaChunk> chunk;
+            if (is_sha) {
+                chunk = lua_cache_.get(args[1]);
+                if (!chunk) {
+                    RespWriter::append_error(out, "NOSCRIPT No matching script. Please use EVAL.");
+                    return true;
+                }
+            } else {
+                try {
+                    chunk = lua_cache_.compile_and_cache(args[1]);
+                } catch (const lua::LuaError& ex) {
+                    RespWriter::append_error(out, "ERR Error compiling script: " + ex.message);
+                    return true;
+                }
+            }
+
+            std::vector<std::string_view> keys;
+            keys.reserve(static_cast<size_t>(numkeys));
+            for (int64_t i = 0; i < numkeys; ++i) keys.push_back(args[3 + static_cast<size_t>(i)]);
+            std::vector<std::string_view> argv;
+            for (size_t i = 3 + static_cast<size_t>(numkeys); i < args.size(); ++i) argv.push_back(args[i]);
+
+            bool prev_ro = sess.in_lua_ro;
+            sess.in_lua_ro = prev_ro || is_ro;
+            ++sess.lua_depth;
+            struct LuaGuard {
+                ClientSessionState& s; bool pro;
+                ~LuaGuard() { --s.lua_depth; s.in_lua_ro = pro; }
+            } lg{sess, prev_ro};
+
+            auto cb = [this, &sess](const std::vector<std::string>& cargs) -> std::string {
+                std::vector<std::string_view> svs;
+                svs.reserve(cargs.size());
+                for (const auto& s : cargs) svs.emplace_back(s);
+                std::string reply;
+                if (!svs.empty()) {
+                    char cb_buf[32];
+                    std::string_view ccmd = to_upper_cmd(svs[0], cb_buf, sizeof(cb_buf));
+                    execute_single(std::span<const std::string_view>(svs.data(), svs.size()), ccmd, sess, reply);
+                }
+                return reply;
+            };
+
+            try {
+                lua::VM vm(std::move(cb), sess.resp3);
+                lua::Val res = vm.execute(*chunk, keys, argv);
+                vm.encode_resp(res, out);
+            } catch (const lua::LuaError& ex) {
+                RespWriter::append_error(out, "ERR " + ex.message);
+            }
             return true;
         }
 

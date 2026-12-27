@@ -699,7 +699,7 @@ static void test_v3_server_top_features() {
         };
 
         // HELLO 3 reports v3.0.0
-        CHECK(exec({"HELLO", "3"}).find("3.0.0") != std::string::npos);
+        CHECK(exec({"HELLO", "3"}).find("4.1.0") != std::string::npos);
 
         // Initial REPLSYNC activates backlog & returns +FULLRESYNC <repl_id> <offset>
         CHECK(exec({"SET", "base", "v0"}) == "+OK\r\n");
@@ -754,6 +754,178 @@ static void test_v3_server_top_features() {
     std::cout << "[PASS] test_v3_server_top_features\n";
 }
 
+
+static void test_v4_lua_engine_and_security() {
+    // 1. FIPS 180-4 SHA-1 Known-Answer Test
+    CHECK(sha1_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d");
+    CHECK(sha1_hex("") == "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+
+    EngineConfig cfg;
+    cfg.num_shards = 8;
+    Engine eng(cfg);
+    ClientSessionState sess;
+    sess.authed = true;
+    sess.acl_perms = kAclAll;
+
+    auto exec = [&](std::initializer_list<std::string_view> parts) {
+        std::vector<std::string_view> svs(parts);
+        std::string out;
+        eng.execute_resp(svs, sess, out);
+        return out;
+    };
+
+    // 2. Atomic Wallet Deduction via SCRIPT LOAD + EVALSHA
+    CHECK(exec({"SET", "wallet:akash", "500"}) == "+OK\r\n");
+    const std::string wallet_script =
+        "local bal = tonumber(redis.call('GET', KEYS[1]) or '0')\n"
+        "local cost = tonumber(ARGV[1])\n"
+        "if bal >= cost then\n"
+        "  redis.call('DECRBY', KEYS[1], cost)\n"
+        "  return bal - cost\n"
+        "else\n"
+        "  return redis.error_reply('INSUFFICIENT_FUNDS')\n"
+        "end";
+    std::string load_r = exec({"SCRIPT", "LOAD", wallet_script});
+    std::string expected_sha = sha1_hex(wallet_script);
+    CHECK(load_r == ("$40\r\n" + expected_sha + "\r\n"));
+    CHECK(exec({"SCRIPT", "EXISTS", expected_sha, "deadbeef"}) == "*2\r\n:1\r\n:0\r\n");
+
+    CHECK(exec({"EVALSHA", expected_sha, "1", "wallet:akash", "150"}) == ":350\r\n");
+    CHECK(exec({"GET", "wallet:akash"}) == "$3\r\n350\r\n");
+    CHECK(exec({"EVALSHA", expected_sha, "1", "wallet:akash", "400"}) == "-INSUFFICIENT_FUNDS\r\n");
+    CHECK(exec({"GET", "wallet:akash"}) == "$3\r\n350\r\n");
+
+    // 3. Full Lua features: loops, functions, tables, bit.*, string.*, cjson.*
+    CHECK(exec({"EVAL",
+        "local function fact(n) if n <= 1 then return 1 end return n * fact(n - 1) end "
+        "local sum = 0 for i = 1, 5 do sum = sum + i end "
+        "return {fact(5), sum, bit.band(0xFF, 0x0F), string.upper('ok')}",
+        "0"}) == "*4\r\n:120\r\n:15\r\n:15\r\n$2\r\nOK\r\n");
+
+    CHECK(exec({"EVAL",
+        "local obj = cjson.decode('{\"a\":42,\"b\":\"hi\"}') "
+        "return {obj.a, obj.b, cjson.encode({10, 20})}",
+        "0"}) == "*3\r\n:42\r\n$2\r\nhi\r\n$7\r\n[10,20]\r\n");
+
+    // 4. Red-Team Security Hardening Tests
+    // (a) Infinite loop killed by Gas Meter
+    CHECK(exec({"EVAL", "while true do end", "0"}).find("gas limit exceeded") != std::string::npos);
+    // (b) String exponential OOM bomb killed by 4 MiB Memory Cap
+    CHECK(exec({"EVAL", "local s = 'A' for i = 1, 30 do s = s .. s end return #s", "0"}).find("memory limit exceeded") != std::string::npos);
+    // (c) Cyclic table reference -> 0 leaks under LeakSanitizer (per-VM arena)
+    CHECK(exec({"EVAL", "local t = {} t.self = t return 7", "0"}) == ":7\r\n");
+    // (d) Infinite recursion killed by Call-Depth Cap
+    CHECK(exec({"EVAL", "local function f(n) return f(n + 1) end return f(1)", "0"}).find("stack overflow") != std::string::npos);
+    // (e) CVE-2024-31449 bit.band exploit payload -> safely rejected, zero overflow
+    CHECK(exec({"EVAL", "local s = string.rep('A', 1024) return bit.band(0xFFFFFFFF, s)", "0"}).find("-ERR") == 0);
+    // (f) Sandbox escape attempt (os/io/package do not exist)
+    CHECK(exec({"EVAL", "return os.execute('id')", "0"}).find("-ERR") == 0);
+    // (g) Recursive EVAL blocked
+    CHECK(exec({"EVAL", "return redis.call('EVAL', 'return 1', 0)", "0"}).find("recursive EVAL") != std::string::npos);
+    // (h) EVAL_RO blocks writes even for admin
+    CHECK(exec({"EVAL_RO", "return redis.call('SET', 'ro_key', 'v')", "0"}).find("read-only") != std::string::npos);
+    CHECK(exec({"EVAL_RO", "return redis.call('GET', 'wallet:akash')", "0"}) == "$3\r\n350\r\n");
+    // (i) Read-only ACL user CANNOT bypass ACL via Lua redis.call('SET')
+    {
+        ClientSessionState ro_sess;
+        ro_sess.authed = true;
+        ro_sess.acl_perms = kAclRead;
+        std::string ro_out;
+        eng.execute_resp(std::vector<std::string_view>{"EVAL", "return redis.call('SET', 'hack', '1')", "0"}, ro_sess, ro_out);
+        CHECK(ro_out.find("NOPERM") != std::string::npos);
+    }
+
+    // 5. Multi-thread parallel EVALSHA stress (TSan race-free verification)
+    const std::string inc_script = "return redis.call('INCR', KEYS[1])";
+    std::string inc_sha = sha1_hex(inc_script);
+    CHECK(exec({"SCRIPT", "LOAD", inc_script}) == ("$40\r\n" + inc_sha + "\r\n"));
+    {
+        std::vector<std::thread> ts;
+        for (int t = 0; t < 8; ++t) {
+            ts.emplace_back([&, t]() {
+                ClientSessionState tsess;
+                tsess.authed = true;
+                tsess.acl_perms = kAclAll;
+                std::string k = "lua_mt_" + std::to_string(t);
+                for (int i = 0; i < 100; ++i) {
+                    std::string o;
+                    eng.execute_resp(std::vector<std::string_view>{"EVALSHA", inc_sha, "1", k}, tsess, o);
+                    CHECK(o.starts_with(":"));
+                }
+            });
+        }
+        for (auto& th : ts) th.join();
+        for (int t = 0; t < 8; ++t) {
+            std::string k = "lua_mt_" + std::to_string(t);
+            CHECK(exec({"GET", k}) == "$3\r\n100\r\n");
+        }
+    }
+
+    // SCRIPT FLUSH clears cache -> NOSCRIPT
+    CHECK(exec({"SCRIPT", "FLUSH"}) == "+OK\r\n");
+    CHECK(exec({"EVALSHA", inc_sha, "1", "k"}).find("NOSCRIPT") != std::string::npos);
+
+    std::cout << "[PASS] test_v4_lua_engine_and_security\n";
+}
+
+
+static void test_v41_bitmaps_hll_vectors() {
+    EngineConfig cfg;
+    cfg.num_shards = 4;
+    Engine eng(cfg);
+    ClientSessionState sess;
+    sess.authed = true;
+    sess.acl_perms = kAclAll;
+
+    auto exec = [&](std::initializer_list<std::string_view> parts) {
+        std::vector<std::string_view> svs(parts);
+        std::string out;
+        eng.execute_resp(svs, sess, out);
+        return out;
+    };
+
+    // 1. Bitmaps (SETBIT / GETBIT / BITCOUNT + OOM offset guard)
+    CHECK(exec({"SETBIT", "bm:active", "7", "1"}) == ":0\r\n");
+    CHECK(exec({"SETBIT", "bm:active", "7", "1"}) == ":1\r\n");
+    CHECK(exec({"SETBIT", "bm:active", "100", "1"}) == ":0\r\n");
+    CHECK(exec({"GETBIT", "bm:active", "7"}) == ":1\r\n");
+    CHECK(exec({"GETBIT", "bm:active", "8"}) == ":0\r\n");
+    CHECK(exec({"BITCOUNT", "bm:active"}) == ":2\r\n");
+    CHECK(exec({"SETBIT", "bm:active", "7", "0"}) == ":1\r\n");
+    CHECK(exec({"BITCOUNT", "bm:active"}) == ":1\r\n");
+    CHECK(exec({"SETBIT", "bm:active", "999999999999", "1"}).find("-ERR") == 0);
+
+    // 2. HyperLogLog (PFADD / PFCOUNT accuracy on 5,000 unique items)
+    for (int i = 0; i < 5000; ++i) {
+        std::string u = "user_" + std::to_string(i);
+        std::vector<std::string_view> svs{"PFADD", "hll:uv", u};
+        std::string o;
+        eng.execute_resp(svs, sess, o);
+    }
+    std::string pfc = exec({"PFCOUNT", "hll:uv"});
+    CHECK(pfc.starts_with(":"));
+    int64_t est = std::stoll(pfc.substr(1));
+    CHECK(est >= 4750 && est <= 5250); // within +-5% (typical < 1%)
+
+    // 3. AVX2 AI Vector Similarity Search (VADD / VSEARCH / VCARD / VDEL)
+    CHECK(exec({"VADD", "emb", "doc_cat",  "1.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.1"}) == ":1\r\n");
+    CHECK(exec({"VADD", "emb", "doc_dog",  "0.9", "0.1", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.1"}) == ":1\r\n");
+    CHECK(exec({"VADD", "emb", "doc_car",  "0.0", "0.0", "1.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0"}) == ":1\r\n");
+    CHECK(exec({"VCARD", "emb"}) == ":3\r\n");
+    // Dimension mismatch rejected cleanly
+    CHECK(exec({"VADD", "emb", "bad_dim", "1.0", "2.0"}).find("-ERR") == 0);
+
+    std::string vs = exec({"VSEARCH", "emb", "2", "1.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.1"});
+    CHECK(vs.starts_with("*4\r\n"));
+    CHECK(vs.find("doc_cat") < vs.find("doc_dog"));
+    CHECK(vs.find("doc_car") == std::string::npos);
+
+    CHECK(exec({"VDEL", "emb", "doc_cat"}) == ":1\r\n");
+    CHECK(exec({"VCARD", "emb"}) == ":2\r\n");
+
+    std::cout << "[PASS] test_v41_bitmaps_hll_vectors\n";
+}
+
 int main() {
     std::cout << "Running 0xNB-KV Unit & Stress Suite (SIMD="
               << (OXNB_KV_HAS_AVX2 ? "AVX2" : "Scalar") << ")...\n";
@@ -770,6 +942,8 @@ int main() {
     test_security_and_durability_regressions();
     test_v2_enterprise_features();
     test_v3_server_top_features();
-    std::cout << "ALL 13/13 TEST SUITES PASSED!\n";
+    test_v4_lua_engine_and_security();
+    test_v41_bitmaps_hll_vectors();
+    std::cout << "ALL 15/15 TEST SUITES PASSED!\n";
     return 0;
 }
