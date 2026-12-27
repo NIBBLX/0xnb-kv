@@ -1432,16 +1432,20 @@ private:
         uint16_t now_clk = lru_clock_16(ms_now);
         size_t cap = table_.capacity();
         size_t attempts = 0;
-        while (memory_bytes() + incoming_bytes > max_memory_bytes_ && !table_.empty() && attempts < 64) {
+        while (memory_bytes() + incoming_bytes > max_memory_bytes_ && !table_.empty() && attempts < 256) {
             ++attempts;
             int64_t best_idx = -1;
             uint16_t best_score = 0;
             bool found_any = false;
-            for (size_t s = 0; s < 8; ++s) {
+            size_t sampled = 0;
+            size_t steps = 0;
+            while (sampled < 8 && steps < cap) {
+                ++steps;
                 evict_cursor_ = (evict_cursor_ + 1) & (cap - 1);
                 if (!table_.is_slot_full(evict_cursor_)) continue;
                 SlotEntry& e = table_.slot(evict_cursor_);
                 if (volatile_only && e.expire_at == 0) continue;
+                ++sampled;
                 if (is_lfu) {
                     uint16_t updated = 0;
                     uint8_t freq = lfu_decay_and_read(e.lru_clock, ms_now, updated);
