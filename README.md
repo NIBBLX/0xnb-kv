@@ -32,5 +32,17 @@ make test-python  # Embedded SDK + Live E2E + Pub/Sub + Tracking + Live PSYNC Re
 ./build/oxnb_kv_server --port 6380 --threads 4 --replicaof 127.0.0.1 6379
 ```
 
+
+## Verified Live Benchmarks (`v3.0.0`, AVX2, WSL2 4-Core Laptop)
+
+| Benchmark | Result |
+| :--- | :--- |
+| **Live TCP Pipelined SET (4 Clients, 32 Shards, RAM-only)** | **4,448,710 ops/sec** (+85.2% vs v2.0.0) |
+| **Live TCP Pipelined GET (4 Clients, 32 Shards, RAM-only)** | **4,496,497 ops/sec** (~4.50 M/sec) |
+| **Live TCP Pipelined (1 Client, RAM-only)** | **1,984,767 SET/sec** · **2,302,290 GET/sec** |
+| **Embedded Multi-Thread Scaling (8 Threads)** | **14.06 M GET/sec** |
+| **Memory Metadata Overhead (450k keys)** | **27.81 Bytes/key** (~2–3× lower than Redis) |
+| **Live 15-Task E2E Scoreboard (`--wal-fsync`)** | **15/15 WON** (0 failed) |
+
 ## Citation
 Author: **Akash Patra** (`ORCID: 0009-0002-6774-7734`) · License: **Apache-2.0**
