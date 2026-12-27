@@ -1,4 +1,4 @@
-# 0xNB-KV (`v1.0.0`)
+# 0xNB-KV (`v1.0.1`)
 
 **Zero-Dependency Pure C++20 Thread-per-Core RESP2/RESP3 Key-Value Engine & Embedded Dual-Mode SDK**  
 *Own Every Bit.* · `NIBBLX (0xNB)` · Apache-2.0 License
