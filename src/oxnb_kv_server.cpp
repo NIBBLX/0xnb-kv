@@ -1,4 +1,5 @@
 #include "oxnb/kv/engine.hpp"
+#include "oxnb/kv/tls.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -96,20 +97,33 @@ struct ClientConn {
     ClientSessionState sess;
     bool epoll_out_armed = false;
     bool close_after_write = false;
+#ifdef OXNB_ENABLE_TLS
+    SSL* ssl = nullptr;
+    bool tls_handshaked = false;
+    bool tls_want_write = false;
+    uint64_t accept_ms = 0;
+#endif
 };
 
 static constexpr size_t kMaxClientInBuf = 64ULL * 1024ULL * 1024ULL;
 static constexpr size_t kMaxClientOutBuf = 64ULL * 1024ULL * 1024ULL;
+#ifdef OXNB_ENABLE_TLS
+static constexpr uint64_t kTlsHandshakeTimeoutMs = 5000ULL;
+#endif
 
 void worker_loop(uint32_t worker_id,
                  uint32_t num_workers,
                  bool pin_cores,
                  const std::string& host,
                  uint16_t port,
+                 uint16_t tls_port,
                  const std::string& unix_path,
                  size_t max_clients,
                  uint64_t idle_timeout_ms,
                  Engine* engine,
+#ifdef OXNB_ENABLE_TLS
+                 SSL_CTX* tls_server_ctx,
+#endif
                  std::atomic<int>* startup_err) {
 #ifdef __linux__
     if (pin_cores) {
@@ -124,18 +138,37 @@ void worker_loop(uint32_t worker_id,
 #else
     (void)pin_cores;
 #endif
-    int lfd = create_reuseport_listener(host, port);
-    if (lfd < 0) {
-        startup_err->store(errno, std::memory_order_relaxed);
-        g_running.store(false, std::memory_order_relaxed);
-        return;
+    int lfd = -1;
+    if (port > 0) {
+        lfd = create_reuseport_listener(host, port);
+        if (lfd < 0) {
+            startup_err->store(errno, std::memory_order_relaxed);
+            g_running.store(false, std::memory_order_relaxed);
+            return;
+        }
     }
+
+    int tlfd = -1;
+#ifdef OXNB_ENABLE_TLS
+    if (tls_port > 0 && tls_server_ctx != nullptr) {
+        tlfd = create_reuseport_listener(host, tls_port);
+        if (tlfd < 0) {
+            if (lfd >= 0) ::close(lfd);
+            startup_err->store(errno, std::memory_order_relaxed);
+            g_running.store(false, std::memory_order_relaxed);
+            return;
+        }
+    }
+#else
+    (void)tls_port;
+#endif
 
     int ufd = -1;
     if (worker_id == 0 && !unix_path.empty()) {
         ufd = create_unix_listener(unix_path);
         if (ufd < 0) {
-            ::close(lfd);
+            if (tlfd >= 0) ::close(tlfd);
+            if (lfd >= 0) ::close(lfd);
             startup_err->store(errno, std::memory_order_relaxed);
             g_running.store(false, std::memory_order_relaxed);
             return;
@@ -148,7 +181,8 @@ void worker_loop(uint32_t worker_id,
         if (wfd >= 0) ::close(wfd);
         if (epfd >= 0) ::close(epfd);
         if (ufd >= 0) ::close(ufd);
-        ::close(lfd);
+        if (tlfd >= 0) ::close(tlfd);
+        if (lfd >= 0) ::close(lfd);
         startup_err->store(errno, std::memory_order_relaxed);
         g_running.store(false, std::memory_order_relaxed);
         return;
@@ -160,7 +194,8 @@ void worker_loop(uint32_t worker_id,
         ev.data.fd = fd;
         ::epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
     };
-    add_listen(lfd);
+    if (lfd >= 0) add_listen(lfd);
+    if (tlfd >= 0) add_listen(tlfd);
     add_listen(wfd);
     if (ufd >= 0) add_listen(ufd);
 
@@ -176,6 +211,13 @@ void worker_loop(uint32_t worker_id,
     auto close_conn = [&](int cfd) {
         auto it = conns.find(cfd);
         if (it != conns.end()) {
+#ifdef OXNB_ENABLE_TLS
+            if (it->second.ssl) {
+                SSL_shutdown(it->second.ssl);
+                SSL_free(it->second.ssl);
+                it->second.ssl = nullptr;
+            }
+#endif
             engine->unregister_client(it->second.sess.mailbox);
             conns.erase(it);
             g_active_clients.fetch_sub(1, std::memory_order_relaxed);
@@ -186,6 +228,9 @@ void worker_loop(uint32_t worker_id,
 
     auto update_epoll = [&](ClientConn& c) {
         bool want_out = (c.out_off < c.out_buf.size());
+#ifdef OXNB_ENABLE_TLS
+        if (c.ssl && c.tls_want_write) want_out = true;
+#endif
         if (want_out == c.epoll_out_armed) return; // Zero redundant epoll_ctl syscalls!
         c.epoll_out_armed = want_out;
         epoll_event cev{};
@@ -195,6 +240,27 @@ void worker_loop(uint32_t worker_id,
     };
 
     auto flush_out = [&](ClientConn& c) -> bool {
+#ifdef OXNB_ENABLE_TLS
+        if (c.ssl) {
+            if (!c.tls_handshaked) return true;
+            c.tls_want_write = false;
+            while (c.out_off < c.out_buf.size()) {
+                int chunk = static_cast<int>(std::min<size_t>(c.out_buf.size() - c.out_off, 16384ULL));
+                int w = SSL_write(c.ssl, c.out_buf.data() + c.out_off, chunk);
+                if (w > 0) {
+                    c.out_off += static_cast<size_t>(w);
+                } else {
+                    int e = SSL_get_error(c.ssl, w);
+                    if (e == SSL_ERROR_WANT_WRITE) { c.tls_want_write = true; return true; }
+                    if (e == SSL_ERROR_WANT_READ) { return true; }
+                    return false;
+                }
+            }
+            c.out_buf.clear();
+            c.out_off = 0;
+            return !c.close_after_write;
+        }
+#endif
         while (c.out_off < c.out_buf.size()) {
             iovec iov{};
             iov.iov_base = const_cast<char*>(c.out_buf.data() + c.out_off);
@@ -218,7 +284,25 @@ void worker_loop(uint32_t worker_id,
         return !c.close_after_write;
     };
 
-    auto accept_from = [&](int listen_fd, bool is_tcp) {
+#ifdef OXNB_ENABLE_TLS
+    // Returns: 1 = handshake complete, 0 = in progress, -1 = fatal error
+    auto step_tls_handshake = [&](ClientConn& c) -> int {
+        c.tls_want_write = false;
+        int rc = SSL_accept(c.ssl);
+        if (rc == 1) {
+            c.tls_handshaked = true;
+            c.last_active_ms = now_ms();
+            return 1;
+        }
+        int e = SSL_get_error(c.ssl, rc);
+        if (e == SSL_ERROR_WANT_READ) return 0;
+        if (e == SSL_ERROR_WANT_WRITE) { c.tls_want_write = true; return 0; }
+        return -1;
+    };
+#endif
+
+    auto accept_from = [&](int listen_fd, bool is_tcp, bool is_tls) {
+        (void)is_tls;
         while (true) {
             int cfd = ::accept4(listen_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (cfd < 0) {
@@ -229,9 +313,11 @@ void worker_loop(uint32_t worker_id,
             size_t cur_clients = g_active_clients.fetch_add(1, std::memory_order_relaxed);
             if (cur_clients >= max_clients) {
                 g_active_clients.fetch_sub(1, std::memory_order_relaxed);
-                static constexpr char kMaxCliErr[] = "-ERR max number of clients reached\r\n";
-                ssize_t w = ::send(cfd, kMaxCliErr, sizeof(kMaxCliErr) - 1, MSG_NOSIGNAL);
-                (void)w;
+                if (!is_tls) {
+                    static constexpr char kMaxCliErr[] = "-ERR max number of clients reached\r\n";
+                    ssize_t w = ::send(cfd, kMaxCliErr, sizeof(kMaxCliErr) - 1, MSG_NOSIGNAL);
+                    (void)w;
+                }
                 ::close(cfd);
                 continue;
             }
@@ -246,6 +332,20 @@ void worker_loop(uint32_t worker_id,
             cc.last_active_ms = now_ms();
             cc.sess.authed = !engine->auth_required();
             cc.sess.mailbox = engine->register_client(wfd);
+#ifdef OXNB_ENABLE_TLS
+            if (is_tls && tls_server_ctx != nullptr) {
+                cc.ssl = SSL_new(tls_server_ctx);
+                if (!cc.ssl || SSL_set_fd(cc.ssl, cfd) != 1) {
+                    if (cc.ssl) SSL_free(cc.ssl);
+                    engine->unregister_client(cc.sess.mailbox);
+                    g_active_clients.fetch_sub(1, std::memory_order_relaxed);
+                    ::close(cfd);
+                    continue;
+                }
+                cc.accept_ms = cc.last_active_ms;
+                cc.tls_handshaked = false;
+            }
+#endif
             conns.emplace(cfd, std::move(cc));
 
             epoll_event cev{};
@@ -266,12 +366,16 @@ void worker_loop(uint32_t worker_id,
             int fd = events[i].data.fd;
             uint32_t evf = events[i].events;
 
-            if (fd == lfd) {
-                accept_from(lfd, true);
+            if (lfd >= 0 && fd == lfd) {
+                accept_from(lfd, true, false);
+                continue;
+            }
+            if (tlfd >= 0 && fd == tlfd) {
+                accept_from(tlfd, true, true);
                 continue;
             }
             if (ufd >= 0 && fd == ufd) {
-                accept_from(ufd, false);
+                accept_from(ufd, false, false);
                 continue;
             }
             if (fd == wfd) {
@@ -304,6 +408,22 @@ void worker_loop(uint32_t worker_id,
                 }
             }
 
+#ifdef OXNB_ENABLE_TLS
+            if (c.ssl && !c.tls_handshaked) {
+                int hs = step_tls_handshake(c);
+                if (hs < 0) {
+                    close_conn(fd);
+                    continue;
+                }
+                if (hs == 0) {
+                    update_epoll(c);
+                    continue;
+                }
+                // Handshake just completed; fall through to read any pipelined data!
+                evf |= EPOLLIN;
+            }
+#endif
+
             if (evf & EPOLLIN) {
                 bool closed = false;
                 while (true) {
@@ -316,6 +436,22 @@ void worker_loop(uint32_t worker_id,
                     const size_t cur_sz = c.in_buf.size();
                     const size_t max_read = std::min<size_t>(65536ULL, kMaxClientInBuf - live_bytes);
                     c.in_buf.resize(cur_sz + max_read);
+#ifdef OXNB_ENABLE_TLS
+                    if (c.ssl) {
+                        int r = SSL_read(c.ssl, c.in_buf.data() + cur_sz, static_cast<int>(max_read));
+                        if (r > 0) {
+                            c.in_buf.resize(cur_sz + static_cast<size_t>(r));
+                            c.last_active_ms = now_ms();
+                            continue;  // Drain all buffered OpenSSL records (prevents SSL_pending epoll hang)
+                        }
+                        c.in_buf.resize(cur_sz);
+                        int e = SSL_get_error(c.ssl, r);
+                        if (e == SSL_ERROR_WANT_READ) break;
+                        if (e == SSL_ERROR_WANT_WRITE) { c.tls_want_write = true; break; }
+                        closed = true;
+                        break;
+                    }
+#endif
                     ssize_t r = ::recv(fd, c.in_buf.data() + cur_sz, max_read, 0);
                     if (r > 0) {
                         c.in_buf.resize(cur_sz + static_cast<size_t>(r));
@@ -400,20 +536,33 @@ void worker_loop(uint32_t worker_id,
         uint64_t tnow = now_ms();
         if (tnow - last_expire_ms >= 100) {
             engine->active_expire_tick_worker(worker_id, num_workers, 20);
-            if (idle_timeout_ms > 0) {
-                std::vector<int> idle_fds;
-                for (const auto& [cfd, cc] : conns) {
-                    if (tnow >= cc.last_active_ms && (tnow - cc.last_active_ms) >= idle_timeout_ms) {
-                        idle_fds.push_back(cfd);
-                    }
+            std::vector<int> stale_fds;
+            for (const auto& [cfd, cc] : conns) {
+#ifdef OXNB_ENABLE_TLS
+                if (cc.ssl && !cc.tls_handshaked && tnow >= cc.accept_ms &&
+                    (tnow - cc.accept_ms) >= kTlsHandshakeTimeoutMs) {
+                    stale_fds.push_back(cfd);
+                    continue;
                 }
-                for (int cfd : idle_fds) close_conn(cfd);
+#endif
+                if (idle_timeout_ms > 0 && tnow >= cc.last_active_ms &&
+                    (tnow - cc.last_active_ms) >= idle_timeout_ms) {
+                    stale_fds.push_back(cfd);
+                }
             }
+            for (int cfd : stale_fds) close_conn(cfd);
             last_expire_ms = tnow;
         }
     }
 
     for (auto& [cfd, cc] : conns) {
+#ifdef OXNB_ENABLE_TLS
+        if (cc.ssl) {
+            SSL_shutdown(cc.ssl);
+            SSL_free(cc.ssl);
+            cc.ssl = nullptr;
+        }
+#endif
         engine->unregister_client(cc.sess.mailbox);
         g_active_clients.fetch_sub(1, std::memory_order_relaxed);
         ::close(cfd);
@@ -424,13 +573,18 @@ void worker_loop(uint32_t worker_id,
         ::close(ufd);
         ::unlink(unix_path.c_str());
     }
-    ::close(lfd);
+    if (tlfd >= 0) ::close(tlfd);
+    if (lfd >= 0) ::close(lfd);
 }
 
 void replica_sync_loop(const std::string& master_host,
                        uint16_t master_port,
                        const std::string& master_auth,
-                       Engine* engine) {
+                       Engine* engine
+#ifdef OXNB_ENABLE_TLS
+                       , SSL_CTX* tls_client_ctx
+#endif
+                       ) {
     std::string last_repl_id;
     uint64_t last_repl_offset = 0;
     while (g_running.load(std::memory_order_relaxed)) {
@@ -448,9 +602,41 @@ void replica_sync_loop(const std::string& master_host,
         timeval tv{}; tv.tv_sec = 0; tv.tv_usec = 200000;
         ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
+#ifdef OXNB_ENABLE_TLS
+        SSL* ssl = nullptr;
+        if (tls_client_ctx != nullptr) {
+            ssl = SSL_new(tls_client_ctx);
+            if (!ssl || SSL_set_fd(ssl, fd) != 1 || SSL_connect(ssl) != 1) {
+                if (ssl) SSL_free(ssl);
+                ::close(fd);
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                continue;
+            }
+        }
+#endif
+
+        auto close_repl = [&]() {
+#ifdef OXNB_ENABLE_TLS
+            if (ssl) {
+                SSL_shutdown(ssl);
+                SSL_free(ssl);
+                ssl = nullptr;
+            }
+#endif
+            ::close(fd);
+        };
+
         auto send_all = [&](const std::string& s) -> bool {
             size_t off = 0;
             while (off < s.size()) {
+#ifdef OXNB_ENABLE_TLS
+                if (ssl) {
+                    int w = SSL_write(ssl, s.data() + off, static_cast<int>(s.size() - off));
+                    if (w <= 0) return false;
+                    off += static_cast<size_t>(w);
+                    continue;
+                }
+#endif
                 ssize_t w = ::send(fd, s.data() + off, s.size() - off, MSG_NOSIGNAL);
                 if (w <= 0) return false;
                 off += static_cast<size_t>(w);
@@ -474,7 +660,7 @@ void replica_sync_loop(const std::string& master_host,
             RespWriter::append_array_hdr(init_req, 1);
             RespWriter::append_bulk(init_req, "REPLSYNC");
         }
-        if (!send_all(init_req)) { ::close(fd); continue; }
+        if (!send_all(init_req)) { close_repl(); continue; }
 
         std::string buf;
         char tmp[65536];
@@ -486,7 +672,26 @@ void replica_sync_loop(const std::string& master_host,
         std::string discard_out;
 
         while (g_running.load(std::memory_order_relaxed)) {
-            ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+            ssize_t r = 0;
+#ifdef OXNB_ENABLE_TLS
+            if (ssl) {
+                r = SSL_read(ssl, tmp, static_cast<int>(sizeof(tmp)));
+                if (r <= 0) {
+                    int e = SSL_get_error(ssl, static_cast<int>(r));
+                    if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) continue;
+                    if (e == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+                    break;
+                }
+            } else
+#endif
+            {
+                r = ::recv(fd, tmp, sizeof(tmp), 0);
+                if (r == 0) break;
+                if (r < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+                    break;
+                }
+            }
             if (r > 0) {
                 buf.append(tmp, static_cast<size_t>(r));
                 size_t off = 0;
@@ -526,14 +731,9 @@ void replica_sync_loop(const std::string& master_host,
                     engine->flush_wal_batch();
                     buf.erase(0, off);
                 }
-            } else if (r == 0) {
-                break;
-            } else {
-                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
-                break;
             }
         }
-        ::close(fd);
+        close_repl();
     }
 }
 
@@ -567,25 +767,34 @@ bool parse_mem_arg(const std::string& s, size_t& out) {
 }
 
 void print_usage() {
-    std::cout << "0xNB-KV v4.1.0 — Pure C++20 Thread-per-Core RESP2/RESP3 KV Engine\n"
+    std::cout << "0xNB-KV v4.2.0 — Pure C++20 Thread-per-Core RESP2/RESP3 KV Engine\n"
               << "Usage: oxnb_kv_server [options]\n"
-              << "  --host <ip>          Bind IP (default: 127.0.0.1)\n"
-              << "  --port <port>        TCP port (default: 6379)\n"
-              << "  --unixsocket <path>  Optional Unix domain socket path\n"
-              << "  --threads <n>        Worker threads / shards (default: hardware_concurrency)\n"
-              << "  --maxclients <n>     Maximum concurrent client connections (default: 10000)\n"
-              << "  --timeout <sec>      Close idle clients after N seconds, 0=off (default: 300)\n"
-              << "  --maxmemory <size>   Memory limit, e.g. 512MB, 4GB (default: 0 = unlimited)\n"
-              << "  --policy <p>         allkeys-lru | volatile-lru | allkeys-lfu | volatile-lfu | noeviction\n"
-              << "  --requirepass <pw>   Password for AUTH (or OXNB_KV_PASS env)\n"
-              << "  --data-dir <dir>     Directory for fork-less snapshots & WAL\n"
-              << "  --wal                Enable CRC32 Write-Ahead Log\n"
-              << "  --wal-fsync          Group-commit fsync() WAL per batch (strict durability)\n"
-              << "  --replicaof <ip> <p> Run as live read-only replica of primary server\n"
-              << "  --masterauth <pw>    Password to authenticate to primary server\n"
-              << "  --shards <n>         Explicit shard count (default: 1 for 1T, threads*8 for multi-core)\n"
-              << "  --no-pin-cores       Disable Linux CPU core affinity pinning\n"
-              << "  --quiet              Suppress startup banner\n";
+              << "  --host <ip>               Bind IP (default: 127.0.0.1)\n"
+              << "  --port <port>             Plaintext TCP port, 0=disable (default: 6379)\n"
+              << "  --tls-port <port>         TLS 1.3 TCP port (requires build with make TLS=1)\n"
+              << "  --tls-cert <file>         Server TLS certificate chain (PEM)\n"
+              << "  --tls-key <file>          Server TLS private key (PEM)\n"
+              << "  --tls-ca <file>           Trusted CA certificate for mTLS / replication (PEM)\n"
+              << "  --tls-auth-clients yes|no Enforce mutual TLS (mTLS) client certificates (default: no)\n"
+              << "  --tls-allow-12            Allow TLS 1.2 clients (default: strict TLS 1.3 only)\n"
+              << "  --tls-replication         Use TLS 1.3 for outgoing Primary<->Replica link\n"
+              << "  --tls-client-cert <file>  Optional client cert for mTLS replication\n"
+              << "  --tls-client-key <file>   Optional client key for mTLS replication\n"
+              << "  --unixsocket <path>       Optional Unix domain socket path\n"
+              << "  --threads <n>             Worker threads / shards (default: hardware_concurrency)\n"
+              << "  --maxclients <n>          Maximum concurrent client connections (default: 10000)\n"
+              << "  --timeout <sec>           Close idle clients after N seconds, 0=off (default: 300)\n"
+              << "  --maxmemory <size>        Memory limit, e.g. 512MB, 4GB (default: 0 = unlimited)\n"
+              << "  --policy <p>              allkeys-lru | volatile-lru | allkeys-lfu | volatile-lfu | noeviction\n"
+              << "  --requirepass <pw>        Password for AUTH (or OXNB_KV_PASS env)\n"
+              << "  --data-dir <dir>          Directory for fork-less snapshots & WAL\n"
+              << "  --wal                     Enable CRC32 Write-Ahead Log\n"
+              << "  --wal-fsync               Group-commit fsync() WAL per batch (strict durability)\n"
+              << "  --replicaof <ip> <p>      Run as live read-only replica of primary server\n"
+              << "  --masterauth <pw>         Password to authenticate to primary server\n"
+              << "  --shards <n>              Explicit shard count (default: 1 for 1T, threads*8 for multi-core)\n"
+              << "  --no-pin-cores            Disable Linux CPU core affinity pinning\n"
+              << "  --quiet                   Suppress startup banner\n";
 }
 
 } // namespace
@@ -597,6 +806,7 @@ int main(int argc, char** argv) {
 
     std::string host = "127.0.0.1";
     uint16_t port = 6379;
+    TlsConfig tls_cfg;
     std::string unix_path;
     uint32_t threads = std::max(1U, std::thread::hardware_concurrency());
     uint32_t explicit_shards = 0;
@@ -616,6 +826,24 @@ int main(int argc, char** argv) {
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
         else if (a == "--quiet") { quiet = true; }
         else if (a == "--no-pin-cores") { pin_cores = false; }
+        else if (a == "--tls-allow-12") { tls_cfg.allow_tls12 = true; }
+        else if (a == "--tls-replication") { tls_cfg.tls_replication = true; }
+        else if (a == "--tls-port" && i + 1 < argc) {
+            if (!parse_strict_uint<uint16_t>(argv[++i], tls_cfg.tls_port, 1, 65535)) {
+                std::cerr << "Invalid --tls-port (expected 1..65535)\n"; return 1;
+            }
+        }
+        else if (a == "--tls-cert" && i + 1 < argc) { tls_cfg.cert_file = argv[++i]; }
+        else if (a == "--tls-key" && i + 1 < argc) { tls_cfg.key_file = argv[++i]; }
+        else if (a == "--tls-ca" && i + 1 < argc) { tls_cfg.ca_file = argv[++i]; }
+        else if (a == "--tls-client-cert" && i + 1 < argc) { tls_cfg.client_cert_file = argv[++i]; }
+        else if (a == "--tls-client-key" && i + 1 < argc) { tls_cfg.client_key_file = argv[++i]; }
+        else if (a == "--tls-auth-clients" && i + 1 < argc) {
+            std::string v = argv[++i];
+            if (v == "yes" || v == "true" || v == "1") tls_cfg.auth_clients = true;
+            else if (v == "no" || v == "false" || v == "0") tls_cfg.auth_clients = false;
+            else { std::cerr << "Invalid --tls-auth-clients (expected yes|no)\n"; return 1; }
+        }
         else if (a == "--shards" && i + 1 < argc) {
             if (!parse_strict_uint<uint32_t>(argv[++i], explicit_shards, 1, 1024)) {
                 std::cerr << "Invalid --shards (expected 1..1024)\n"; return 1;
@@ -633,8 +861,8 @@ int main(int argc, char** argv) {
         }
         else if (a == "--host" && i + 1 < argc) { host = argv[++i]; }
         else if (a == "--port" && i + 1 < argc) {
-            if (!parse_strict_uint<uint16_t>(argv[++i], port, 1, 65535)) {
-                std::cerr << "Invalid --port (expected 1..65535)\n"; return 1;
+            if (!parse_strict_uint<uint16_t>(argv[++i], port, 0, 65535)) {
+                std::cerr << "Invalid --port (expected 0..65535)\n"; return 1;
             }
         }
         else if (a == "--unixsocket" && i + 1 < argc) { unix_path = argv[++i]; }
@@ -674,6 +902,34 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (port == 0 && tls_cfg.tls_port == 0 && unix_path.empty()) {
+        std::cerr << "At least one of --port, --tls-port, or --unixsocket must be enabled\n";
+        return 1;
+    }
+
+#ifdef OXNB_ENABLE_TLS
+    TlsContext tls_ctx;
+    if (tls_cfg.tls_port > 0) {
+        std::string tls_err;
+        if (!tls_ctx.init_server(tls_cfg, tls_err)) {
+            std::cerr << "[0xNB-KV TLS] " << tls_err << "\n";
+            return 1;
+        }
+    }
+    if (cfg.is_replica && tls_cfg.tls_replication) {
+        std::string tls_err;
+        if (!tls_ctx.init_client(tls_cfg, tls_err)) {
+            std::cerr << "[0xNB-KV TLS] " << tls_err << "\n";
+            return 1;
+        }
+    }
+#else
+    if (tls_cfg.tls_port > 0 || tls_cfg.tls_replication) {
+        std::cerr << "[0xNB-KV] TLS flags require building with `make TLS=1`\n";
+        return 1;
+    }
+#endif
+
     if (!cfg.data_dir.empty()) {
         ::mkdir(cfg.data_dir.c_str(), 0755);
     }
@@ -689,7 +945,10 @@ int main(int argc, char** argv) {
     Engine engine(cfg);
 
     if (!quiet) {
-        std::cout << "[0xNB-KV v4.1.0] Listening on " << host << ":" << port
+        std::cout << "[0xNB-KV v4.2.0] Listening on "
+                  << (port > 0 ? (host + ":" + std::to_string(port)) : "plaintext:OFF")
+                  << (tls_cfg.tls_port > 0 ? (" + tls:" + host + ":" + std::to_string(tls_cfg.tls_port) +
+                                              (tls_cfg.auth_clients ? "(mTLS-1.3)" : "(TLS-1.3)")) : "")
                   << (unix_path.empty() ? "" : (" + unix:" + unix_path))
                   << " | threads=" << threads
                   << " | shards=" << cfg.num_shards
@@ -704,11 +963,20 @@ int main(int argc, char** argv) {
     workers.reserve(threads);
     uint64_t idle_timeout_ms = idle_timeout_sec * 1000ULL;
     for (uint32_t t = 0; t < threads; ++t) {
-        workers.emplace_back(worker_loop, t, threads, pin_cores, host, port, unix_path, max_clients, idle_timeout_ms, &engine, &startup_err);
+        workers.emplace_back(worker_loop, t, threads, pin_cores, host, port, tls_cfg.tls_port,
+                             unix_path, max_clients, idle_timeout_ms, &engine,
+#ifdef OXNB_ENABLE_TLS
+                             tls_ctx.server_ctx(),
+#endif
+                             &startup_err);
     }
     std::thread repl_thread;
     if (cfg.is_replica) {
-        repl_thread = std::thread(replica_sync_loop, cfg.replica_host, cfg.replica_port, master_auth, &engine);
+        repl_thread = std::thread(replica_sync_loop, cfg.replica_host, cfg.replica_port, master_auth, &engine
+#ifdef OXNB_ENABLE_TLS
+                                  , tls_cfg.tls_replication ? tls_ctx.client_ctx() : nullptr
+#endif
+        );
     }
     for (auto& w : workers) w.join();
     if (repl_thread.joinable()) repl_thread.join();
